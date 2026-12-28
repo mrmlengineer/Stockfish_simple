@@ -213,6 +213,10 @@ ExtMove* MovePicker::score(MoveList<Type>& ml) {
 template<typename Pred>
 Move MovePicker::select(Pred filter) {
 
+    // Avoid GCC's unroll dispatch when selection stops at the first match.
+#if defined(__GNUC__) && __GNUC__ >= 8
+    #pragma GCC unroll 1
+#endif
     for (; cur < endCur; ++cur)
         if (*cur != ttMove && filter())
             return *cur++;
