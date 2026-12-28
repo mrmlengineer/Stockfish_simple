@@ -1214,8 +1214,12 @@ icx-profile-use:
 	EXTRALDFLAGS='-fprofile-use ' \
 	all
 
-.depend: $(SRCS)
-	-@$(CXX) $(DEPENDFLAGS) -MM $(SRCS) > $@ 2> /dev/null
+# -MM alone drops subdirectories, merging evaluate.o with nnuex/evaluate.o.
+# Regenerate the include graph when a header changes its own includes.
+.depend: Makefile $(SRCS)
+	@for src in $(SRCS); do \
+		$(CXX) $(DEPENDFLAGS) -MM -MP -MT "$${src%.cpp}.o" -MT "$@" "$$src" || exit 1; \
+	done > $@.tmp && mv -f $@.tmp $@
 
 ifeq (, $(filter $(MAKECMDGOALS), help strip install clean net objclean profileclean format config-sanity))
 -include .depend
