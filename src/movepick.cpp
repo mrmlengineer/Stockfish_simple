@@ -129,73 +129,82 @@ MovePicker::MovePicker(const Position& p, Move ttm, int th, const CapturePieceTo
 
 // Assigns a numerical value to each move in a list, used for sorting.
 // Captures are ordered by Most Valuable Victim (MVV), preferring captures
-// with a good history. Quiets moves are ordered using the history tables.
+// with a good history. Quiet moves are ordered using the history tables.
 template<GenType Type>
 ExtMove* MovePicker::score(MoveList<Type>& ml) {
 
     static_assert(Type == CAPTURES || Type == QUIETS || Type == EVASIONS, "Wrong type");
 
-    Color us = pos.side_to_move();
+    const Color us = pos.side_to_move();
+    ExtMove*    it = cur;
 
-    [[maybe_unused]] Bitboard threatByLesser[KING + 1];
     if constexpr (Type == QUIETS)
     {
+        Bitboard threatByLesser[KING + 1];
         threatByLesser[PAWN]   = 0;
         threatByLesser[KNIGHT] = threatByLesser[BISHOP] = pos.attacks_by<PAWN>(~us);
         threatByLesser[ROOK] =
           pos.attacks_by<KNIGHT>(~us) | pos.attacks_by<BISHOP>(~us) | threatByLesser[KNIGHT];
         threatByLesser[QUEEN] = pos.attacks_by<ROOK>(~us) | threatByLesser[ROOK];
         threatByLesser[KING]  = pos.attacks_by<QUEEN>(~us) | threatByLesser[QUEEN];
-    }
 
-    ExtMove* it = cur;
-    for (auto move : ml)
-    {
-        ExtMove& m = *it++;
-        m          = move;
+        // Cache table addresses for this batch, keeping the shared pawn
+        // history load inside the loop for each move.
+        const auto& main = (*mainHistory)[us];
+        const auto& pawn = sharedHistory->pawn_entry(pos);
+        const auto& ch0  = *continuationHistory[0];
+        const auto& ch1  = *continuationHistory[1];
+        const auto& ch2  = *continuationHistory[2];
+        const auto& ch3  = *continuationHistory[3];
+        const auto& ch5  = *continuationHistory[5];
+        const auto* low  = ply < LOW_PLY_HISTORY_SIZE ? &(*lowPlyHistory)[ply] : nullptr;
 
-        const Square    from          = m.from_sq();
-        const Square    to            = m.to_sq();
-        const Piece     pc            = pos.moved_piece(m);
-        const PieceType pt            = type_of(pc);
-        const Piece     capturedPiece = pos.piece_on(to);
-
-        if constexpr (Type == CAPTURES)
-            m.value = (*captureHistory)[pc][to][type_of(capturedPiece)]
-                    + 7 * int(PieceValue[capturedPiece]);
-
-        else if constexpr (Type == QUIETS)
+        for (Move move : ml)
         {
-            // histories
-            m.value = 2 * (*mainHistory)[us][m.raw()];
-            m.value += 2 * sharedHistory->pawn_entry(pos)[pc][to];
-            m.value += (*continuationHistory[0])[pc][to];
-            m.value += (*continuationHistory[1])[pc][to];
-            m.value += (*continuationHistory[2])[pc][to];
-            m.value += (*continuationHistory[3])[pc][to];
-            m.value += (*continuationHistory[5])[pc][to];
+            const Square    from = move.from_sq();
+            const Square    to   = move.to_sq();
+            const Piece     pc   = pos.moved_piece(move);
+            const PieceType pt   = type_of(pc);
 
-            // bonus for checks
-            m.value += (bool(pos.check_squares(pt) & to) && pos.see_ge(m, -75)) * 16384;
+            int value = 2 * (main[move.raw()] + pawn[pc][to]);
+            value += ch0[pc][to] + ch1[pc][to] + ch2[pc][to] + ch3[pc][to] + ch5[pc][to];
 
-            // penalty for moving to a square threatened by a lesser piece
-            // or bonus for escaping an attack by a lesser piece.
-            int v = threatByLesser[pt] & to ? -19 : 20 * bool(threatByLesser[pt] & from);
-            m.value += PieceValue[pt] * v;
+            if ((pos.check_squares(pt) & to) && pos.see_ge(move, -75))
+                value += 16384;
 
+            // Moving onto a threatened square takes precedence over escaping one.
+            const int escape = 20 * bool(threatByLesser[pt] & from);
+            value += PieceValue[pt] * ((threatByLesser[pt] & to) ? -19 : escape);
 
-            if (ply < LOW_PLY_HISTORY_SIZE)
-                m.value += 8 * (*lowPlyHistory)[ply][m.raw()] / (1 + ply);
+            if (low)
+                value += 8 * (*low)[move.raw()] / (1 + ply);
+
+            *it       = move;
+            it->value = value;
+            ++it;
         }
-
-        else  // Type == EVASIONS
+    }
+    else
+    {
+        for (Move move : ml)
         {
-            if (pos.capture_stage(m))
+            ExtMove& m = *it++;
+            m          = move;
+
+            const Square to            = move.to_sq();
+            const Piece  pc            = pos.moved_piece(move);
+            const Piece  capturedPiece = pos.piece_on(to);
+
+            if constexpr (Type == CAPTURES)
+                m.value = (*captureHistory)[pc][to][type_of(capturedPiece)]
+                        + 7 * int(PieceValue[capturedPiece]);
+            else if (pos.capture_stage(move))
                 m.value = PieceValue[capturedPiece] + (1 << 28);
             else
-                m.value = (*mainHistory)[us][m.raw()] + (*continuationHistory[0])[pc][to];
+                m.value = (*mainHistory)[us][move.raw()] + (*continuationHistory[0])[pc][to];
         }
     }
+
     return it;
 }
 
