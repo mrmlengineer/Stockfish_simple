@@ -375,7 +375,34 @@ void dense_layer_clip_q_avx2_out32(const std::uint8_t* input,
     quantize_clip_i32_to_u8_avx2_exact(acc, 32, weightScaleHidden, hiddenQuantizedOne, out);
 }
 
-template<std::size_t InputDim>
+constexpr std::size_t kH2ChunksPerSum = 4;
+
+// Each maddubs lane combines two weights per chunk. For inputs in [0, 127],
+// 127 times the positive or negative weight sum bounds each partial sum.
+// Check both signs separately because cancellation depends on the inputs.
+bool can_group_h2_chunks(const std::int8_t* packed) {
+    constexpr std::size_t chunkBytes = kExpectedPosH2 * 4;
+    constexpr int limit = std::numeric_limits<std::int16_t>::max() / kMaxPackedHiddenQuantizedOne;
+    static_assert(kExpectedH1Pos % (4 * kH2ChunksPerSum) == 0);
+
+    for (std::size_t c = 0; c < kExpectedH1Pos / 4; c += kH2ChunksPerSum)
+        for (std::size_t lane = 0; lane < chunkBytes; lane += 2)
+        {
+            int positive = 0, negative = 0;
+            for (std::size_t j = 0; j < kH2ChunksPerSum; ++j)
+                for (std::size_t k = 0; k < 2; ++k)
+                {
+                    const int w = packed[(c + j) * chunkBytes + lane + k];
+                    positive += std::max(w, 0);
+                    negative += std::max(-w, 0);
+                }
+            if (positive > limit || negative > limit)
+                return false;
+        }
+    return true;
+}
+
+template<std::size_t InputDim, std::size_t ChunksPerSum>
 void dense_layer_clip_q_avx2_packed_out16(const std::uint8_t* input,
                                           const std::int8_t*  weightPacked4,
                                           const std::int32_t* bias,
@@ -384,25 +411,29 @@ void dense_layer_clip_q_avx2_packed_out16(const std::uint8_t* input,
                                           std::uint8_t*       out) {
     static_assert(InputDim % 4 == 0, "InputDim must be divisible by 4");
     constexpr std::size_t chunkCount = InputDim / 4;
+    static_assert(chunkCount % ChunksPerSum == 0);
 
     __m256i acc0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bias));
     __m256i acc1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bias + 8));
     const __m256i ones16 = _mm256_set1_epi16(1);
 
-    for (std::size_t c = 0; c < chunkCount; ++c)
+    for (std::size_t c = 0; c < chunkCount; c += ChunksPerSum)
     {
-        std::uint32_t in4 = 0;
-        std::memcpy(&in4, input + c * 4, sizeof(in4));
-        const __m256i inVec = _mm256_set1_epi32(static_cast<std::int32_t>(in4));
-        const auto*   wChunk = weightPacked4 + c * (16 * 4);
-
-        const __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wChunk));
-        const __m256i w1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wChunk + 32));
-
-        const __m256i pair0 = _mm256_maddubs_epi16(inVec, w0);
-        const __m256i pair1 = _mm256_maddubs_epi16(inVec, w1);
-        acc0                = _mm256_add_epi32(acc0, _mm256_madd_epi16(pair0, ones16));
-        acc1                = _mm256_add_epi32(acc1, _mm256_madd_epi16(pair1, ones16));
+        __m256i sum0 = _mm256_setzero_si256();
+        __m256i sum1 = _mm256_setzero_si256();
+        for (std::size_t j = 0; j < ChunksPerSum; ++j)
+        {
+            std::uint32_t in4;
+            std::memcpy(&in4, input + (c + j) * 4, sizeof(in4));
+            const __m256i inVec = _mm256_set1_epi32(static_cast<std::int32_t>(in4));
+            const auto*   row   = weightPacked4 + (c + j) * (16 * 4);
+            const __m256i w0    = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row));
+            const __m256i w1    = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + 32));
+            sum0 = _mm256_add_epi16(sum0, _mm256_maddubs_epi16(inVec, w0));
+            sum1 = _mm256_add_epi16(sum1, _mm256_maddubs_epi16(inVec, w1));
+        }
+        acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(sum0, ones16));
+        acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(sum1, ones16));
     }
 
     alignas(32) std::int32_t acc[16];
@@ -492,11 +523,15 @@ void dense_layer_clip_q_fixed_out16(const std::uint8_t* input,
                                     const std::int32_t* bias,
                                     std::int32_t        weightScaleHidden,
                                     std::int32_t        hiddenQuantizedOne,
+                                    [[maybe_unused]] bool groupChunks,
                                     std::uint8_t*       out) {
 #if NNUEX_HAS_AVX2_INTRINSICS
-    if (weightPacked4)
-        dense_layer_clip_q_avx2_packed_out16<InputDim>(input, weightPacked4, bias, weightScaleHidden,
-                                                       hiddenQuantizedOne, out);
+    if (weightPacked4 && groupChunks)
+        dense_layer_clip_q_avx2_packed_out16<InputDim, kH2ChunksPerSum>(
+          input, weightPacked4, bias, weightScaleHidden, hiddenQuantizedOne, out);
+    else if (weightPacked4)
+        dense_layer_clip_q_avx2_packed_out16<InputDim, 1>(
+          input, weightPacked4, bias, weightScaleHidden, hiddenQuantizedOne, out);
     else
         dense_layer_clip_q_avx2_out16(input, InputDim, weight, bias, weightScaleHidden,
                                       hiddenQuantizedOne, out);
@@ -1417,6 +1452,7 @@ struct FeatureBundle {
 struct Network::Impl {
     Header header{};
     bool   metadataJsonPresent = false;
+    bool   groupH2Chunks       = false;
     int    engineValueOutputScale = kDefaultEngineValueOutputScale;
     std::int32_t psqtFtQuantizedOne       = 0;  // from metadata PSQT_FT_QUANTIZED_ONE
     std::int32_t positionalFtQuantizedOne = 0;  // from metadata POSITIONAL_FT_QUANTIZED_ONE
@@ -1804,6 +1840,9 @@ bool load_payload_quantized(const std::vector<std::uint8_t>& fileBytes, Network:
         return false;
     }
 
+#if NNUEX_HAS_AVX2_INTRINSICS
+    impl.groupH2Chunks = true;
+#endif
     for (auto& b : impl.positionalBuckets)
     {
         if (!read_raw_array<std::int8_t>(rd, b.h2Weight.size(), b.h2Weight)
@@ -1816,6 +1855,9 @@ bool load_payload_quantized(const std::vector<std::uint8_t>& fileBytes, Network:
         }
         prepack_weight_rows_to_chunk4<kExpectedH1Pos, kExpectedPosH2>(b.h2Weight, b.h2WeightPacked4);
         prepack_weight_rows_to_chunk4<kExpectedPosH2, kExpectedPosH3>(b.h3Weight, b.h3WeightPacked4);
+#if NNUEX_HAS_AVX2_INTRINSICS
+        impl.groupH2Chunks = impl.groupH2Chunks && can_group_h2_chunks(b.h2WeightPacked4.data());
+#endif
     }
 
     if (!read_raw_array<std::int8_t>(rd, impl.positionalOutputWeight.size(), impl.positionalOutputWeight)
@@ -2274,7 +2316,7 @@ std::optional<Evaluation> evaluate_encoded_alt_direct(const Network::Impl& impl,
     dense_layer_clip_q_fixed_out16<kExpectedH1Pos>(positionalH1Clip.data(), posB.h2Weight.data(),
                                                    posB.h2WeightPacked4.data(), posB.h2Bias.data(),
                                                    impl.weightScaleHidden, impl.hiddenQuantizedOne,
-                                                   posH2.data());
+                                                   impl.groupH2Chunks, posH2.data());
     dense_layer_clip_q_fixed_out32<kExpectedPosH2>(posH2.data(), posB.h3Weight.data(),
                                                    posB.h3WeightPacked4.data(), posB.h3Bias.data(),
                                                    impl.weightScaleHidden, impl.hiddenQuantizedOne,
@@ -2491,7 +2533,8 @@ std::optional<Evaluation> evaluate_incremental_state_impl(const Network::Impl& i
     std::int64_t    posOutAccQ = 0;
     dense_layer_clip_q_fixed_out16<kExpectedH1Pos>(
       state.positionalH1Clip.data(), posB.h2Weight.data(), posB.h2WeightPacked4.data(),
-      posB.h2Bias.data(), impl.weightScaleHidden, impl.hiddenQuantizedOne, posH2.data());
+      posB.h2Bias.data(), impl.weightScaleHidden, impl.hiddenQuantizedOne, impl.groupH2Chunks,
+      posH2.data());
     dense_layer_clip_q_fixed_out32<kExpectedPosH2>(
       posH2.data(), posB.h3Weight.data(), posB.h3WeightPacked4.data(), posB.h3Bias.data(),
       impl.weightScaleHidden, impl.hiddenQuantizedOne, posH3.data());
