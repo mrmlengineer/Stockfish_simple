@@ -647,28 +647,16 @@ bool Position::pseudo_legal(const Move m) const {
 }
 
 
-// Tests whether a pseudo-legal move gives a check
-bool Position::gives_check(Move m) const {
+// Check for threats specific to promotions, en passant and castling.
+bool Position::gives_check_special(Move m) const {
 
-    assert(m.is_ok());
-    assert(color_of(moved_piece(m)) == sideToMove);
+    assert(m.type_of() != NORMAL);
 
     Square from = m.from_sq();
     Square to   = m.to_sq();
 
-    // Is there a direct check?
-    if (check_squares(type_of(piece_on(from))) & to)
-        return true;
-
-    // Is there a discovered check?
-    if (blockers_for_king(~sideToMove) & from)
-        return !(line_bb(from, to) & pieces(~sideToMove, KING)) || m.type_of() == CASTLING;
-
     switch (m.type_of())
     {
-    case NORMAL :
-        return false;
-
     case PROMOTION :
         return attacks_bb(m.promotion_type(), to, pieces() ^ from) & pieces(~sideToMove, KING);
 

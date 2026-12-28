@@ -186,6 +186,7 @@ class Position {
     void set_check_info() const;
 
     // Other helpers
+    bool gives_check_special(Move m) const;
     void move_piece(Square from, Square to);
     template<bool Do>
     void do_castling(Color             us,
@@ -326,6 +327,26 @@ inline bool Position::is_chess960() const { return chess960; }
 inline bool Position::capture(Move m) const {
     assert(m.is_ok());
     return (!empty(m.to_sq()) && m.type_of() != CASTLING) || m.type_of() == EN_PASSANT;
+}
+
+// Tests whether a pseudo-legal move gives a check
+inline bool Position::gives_check(Move m) const {
+
+    assert(m.is_ok());
+    assert(color_of(moved_piece(m)) == sideToMove);
+
+    Square from = m.from_sq();
+    Square to   = m.to_sq();
+
+    // Is there a direct check?
+    if (check_squares(type_of(piece_on(from))) & to)
+        return true;
+
+    // Is there a discovered check?
+    if (blockers_for_king(~sideToMove) & from)
+        return !(line_bb(from, to) & pieces(~sideToMove, KING)) || m.type_of() == CASTLING;
+
+    return m.type_of() != NORMAL && gives_check_special(m);
 }
 
 // Returns true if a move is generated from the capture stage, having also
