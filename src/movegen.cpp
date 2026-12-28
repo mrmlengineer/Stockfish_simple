@@ -207,7 +207,7 @@ Move* generate_pawn_moves(const Position& pos, Move* moveList, Bitboard target) 
 
 
 template<Color Us, PieceType Pt>
-Move* generate_moves(const Position& pos, Move* moveList, Bitboard target) {
+inline Move* generate_moves(const Position& pos, Move* moveList, Bitboard target) {
 
     static_assert(Pt != KING && Pt != PAWN, "Unsupported piece type in generate_moves()");
 
