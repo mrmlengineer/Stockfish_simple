@@ -759,9 +759,6 @@ void Position::do_move(Move                      m,
                 assert(relative_rank(us, to) == RANK_6);
                 assert(piece_on(to) == NO_PIECE);
                 assert(piece_on(capsq) == make_piece(them, PAWN));
-
-                // Update board and piece lists in ep case, normal captures are updated later
-                remove_piece(capsq);
             }
 
             st->pawnKey ^= Zobrist::psq[captured][capsq];
@@ -778,9 +775,9 @@ void Position::do_move(Move                      m,
         add_dirty_feature(captured, capsq);
         --dp.pieceCountDelta;
 
+        remove_piece(capsq);
         k ^= Zobrist::psq[captured][capsq];
-        st->materialKey ^=
-          Zobrist::psq[captured][8 + pieceCount[captured] - (m.type_of() != EN_PASSANT)];
+        st->materialKey ^= Zobrist::psq[captured][8 + pieceCount[captured]];
 
         // Reset rule 50 counter
         st->rule50 = 0;
@@ -806,15 +803,7 @@ void Position::do_move(Move                      m,
 
     // Move the piece. The tricky Chess960 castling is handled earlier
     if (m.type_of() != CASTLING)
-    {
-        if (captured && m.type_of() != EN_PASSANT)
-        {
-            remove_piece(from);
-            swap_piece(to, pc);
-        }
-        else
-            move_piece(from, to);
-    }
+        move_piece(from, to);
 
     // If the moving piece is a pawn do some special extra work
     if (type_of(pc) == PAWN)
