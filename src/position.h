@@ -125,7 +125,7 @@ class Position {
     Bitboard attacks_by(Color c) const;
 
     // Properties of moves
-    bool  legal(Move m) const;
+    sf_always_inline bool legal(Move m) const;
     bool  pseudo_legal(const Move m) const;
     bool  capture(Move m) const;
     bool  capture_stage(Move m) const;
@@ -186,6 +186,7 @@ class Position {
     void set_check_info() const;
 
     // Other helpers
+    bool legal_special(Move m) const;
     bool gives_check_special(Move m) const;
     void move_piece(Square from, Square to);
     template<bool Do>
@@ -347,6 +348,31 @@ inline bool Position::gives_check(Move m) const {
         return !(line_bb(from, to) & pieces(~sideToMove, KING)) || m.type_of() == CASTLING;
 
     return m.type_of() != NORMAL && gives_check_special(m);
+}
+
+// Tests whether a pseudo-legal move is legal
+inline bool Position::legal(Move m) const {
+
+    assert(m.is_ok());
+
+    Color  us   = sideToMove;
+    Square from = m.from_sq();
+    Square to   = m.to_sq();
+
+    assert(color_of(moved_piece(m)) == us);
+    assert(piece_on(square<KING>(us)) == make_piece(us, KING));
+
+    if (m.type_of() == EN_PASSANT || m.type_of() == CASTLING)
+        return legal_special(m);
+
+    // If the moving piece is a king, check whether the destination square is
+    // attacked by the opponent.
+    if (type_of(piece_on(from)) == KING)
+        return !(attackers_to_exist(to, pieces() ^ from, ~us));
+
+    // A non-king move is legal if and only if it is not pinned or it
+    // is moving along the ray towards or away from the king.
+    return !(blockers_for_king(us) & from) || line_bb(from, to) & pieces(us, KING);
 }
 
 // Returns true if a move is generated from the capture stage, having also
