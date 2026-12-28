@@ -964,7 +964,7 @@ void Position::do_move(Move                      m,
     assert(dp.opCount >= 2 && dp.opCount <= 4);
     assert(dp.ops[0].featureIndex != Eval::NNUEX::InvalidFeatureIndex);
     assert(dp.pieceCountDelta == (captured ? -1 : 0));
-    assert(dp.opCount == (m.type_of() == CASTLING ? 4 : ((m.type_of() == PROMOTION || captured) ? 3 : 2)));
+    assert(dp.opCount == (m.type_of() == CASTLING ? 4 : captured ? 3 : 2));
 }
 
 
