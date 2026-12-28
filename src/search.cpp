@@ -253,7 +253,11 @@ bool Search::Worker::materialize_nnuex_incremental_top(const Position&          
         return true;
     }
 
+    // Most replay chains are short. Avoid GCC's eight-way unroll dispatch.
     std::size_t begin = nnuexAccumulatorSize;
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 8
+    #pragma GCC unroll 1
+#endif
     while (begin > 0)
     {
         const auto& entry = nnuexAccumulatorStack[begin - 1];
