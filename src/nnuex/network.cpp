@@ -91,19 +91,21 @@ template<std::size_t BlockVecCount>
 inline void clip_pack_store_h1_block_mulhrs(std::uint8_t* dst,
                                             std::size_t   base,
                                             const __m256i (&acc)[BlockVecCount],
-                                            const __m256i& zero16,
                                             const __m256i& mulhrsKVec,
-                                            const __m256i& hiddenQ16) {
-    for (std::size_t block = 0; block < BlockVecCount; ++block)
-    {
-        const __m256i xPos16 = _mm256_max_epi16(acc[block], zero16);
-        __m256i       q16    = _mm256_mulhrs_epi16(xPos16, mulhrsKVec);
-        q16                  = _mm256_min_epi16(q16, hiddenQ16);
+                                            int            hiddenQuantizedOne) {
+    static_assert(BlockVecCount % 2 == 0);
+    const __m256i limit = _mm256_set1_epi8(static_cast<char>(hiddenQuantizedOne));
 
-        const __m128i lo = _mm256_castsi256_si128(q16);
-        const __m128i hi = _mm256_extracti128_si256(q16, 1);
-        const __m128i p8 = _mm_packus_epi16(lo, hi);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + base + block * kH1VectorWidth), p8);
+    for (std::size_t block = 0; block < BlockVecCount; block += 2)
+    {
+        // With a positive multiplier, negative inputs round to zero or below.
+        // Unsigned packing therefore applies ReLU before the upper clamp.
+        const __m256i lo = _mm256_mulhrs_epi16(acc[block], mulhrsKVec);
+        const __m256i hi = _mm256_mulhrs_epi16(acc[block + 1], mulhrsKVec);
+        const __m256i q8 = _mm256_min_epu8(_mm256_packus_epi16(lo, hi), limit);
+        // packus works within each 128-bit lane. Restore input order.
+        const __m256i ordered = _mm256_permute4x64_epi64(q8, _MM_SHUFFLE(3, 1, 2, 0));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + base + block * kH1VectorWidth), ordered);
     }
 }
 
@@ -1982,7 +1984,7 @@ bool fused_positional_h1_update_rows_exact(
 
                 add_signed_h1_rows_block<kH1BlockedVecCount>(acc, rows, signs, j);
                 store_h1_pre_block(nextH1Pre.data(), j, acc);
-                clip_pack_store_h1_block_mulhrs(nextH1Clip.data(), j, acc, zero16, mulhrsKVec, hiddenQ16);
+                clip_pack_store_h1_block_mulhrs(nextH1Clip.data(), j, acc, mulhrsKVec, hiddenQuantizedOne);
             }
 
             for (; j < kExpectedH1Pos; j += kH1VectorWidth)
@@ -2173,7 +2175,7 @@ bool build_alt_positional_h1_sparse_exact(const Network::Impl& impl,
                 add_h1_rows_block(acc, rows.data(), rowCount, j);
                 if (outH1Pre)
                     store_h1_pre_block(outH1Pre->data(), j, acc);
-                clip_pack_store_h1_block_mulhrs(outH1Clip.data(), j, acc, zero16, mulhrsKVec, hiddenQ16);
+                clip_pack_store_h1_block_mulhrs(outH1Clip.data(), j, acc, mulhrsKVec, hiddenQuantizedOne);
             }
 
             for (; j < kExpectedH1Pos; j += kH1VectorWidth)
