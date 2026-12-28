@@ -1463,6 +1463,7 @@ struct Network::Impl {
     int          weightScaleHiddenShift   = 0;  // log2(weightScaleHidden) when power-of-two, else 0
     std::int64_t outputScale              = 0;
     int          positionalFtShift        = 0;  // log2(positionalFtQuantizedOne) when power-of-two, else 0
+    int          engineValueOutputShift   = 0;
     std::int16_t positionalMulhrsK        = 0;  // hiddenQ * 2^(ftShift-1) when it fits in i16, else 0
 
     std::array<BucketLayers<kExpectedH1Pos, kExpectedPosH2, kExpectedPosH3>, kExpectedBucketCount>
@@ -1473,6 +1474,17 @@ struct Network::Impl {
     CacheLineAlignedVector<std::int16_t>                  positionalHidden1Bias;
     alignas(32) std::array<std::int8_t, kExpectedPosH3> positionalOutputWeight{};
     std::int32_t                                         positionalOutputBias = 0;
+
+    Value scale_engine_value(std::int64_t raw) const {
+        // On targets with arithmetic right shift, bias negative inputs so
+        // division by a power of two still rounds toward zero.
+        if (engineValueOutputShift && (std::int64_t(-1) >> 1) == -1)
+        {
+            const auto bias = (raw >> 63) & (engineValueOutputScale - 1);
+            return Value((raw + bias) >> engineValueOutputShift);
+        }
+        return Value(raw / engineValueOutputScale);
+    }
 };
 
 Network::Network(const Network& other) :
@@ -1802,6 +1814,7 @@ bool Network::advance_incremental_state_null_from_meta(const IncrementalState& p
 namespace {
 
 bool load_payload_quantized(const std::vector<std::uint8_t>& fileBytes, Network::Impl& impl, std::string& err) {
+    impl.engineValueOutputShift = log2_power_of_two(impl.engineValueOutputScale);
     const Header& h = impl.header;
     std::size_t   payloadOffset = 0;
     std::size_t   payloadBytes  = 0;
@@ -2336,8 +2349,8 @@ std::optional<Evaluation> evaluate_encoded_alt_direct(const Network::Impl& impl,
                                 / double(impl.outputScale));
 
     Evaluation out;
-    out.psqt       = Value(psqtHeadCpRaw / impl.engineValueOutputScale);
-    out.positional = Value(posHeadCpRaw / impl.engineValueOutputScale);
+    out.psqt       = impl.scale_engine_value(psqtHeadCpRaw);
+    out.positional = impl.scale_engine_value(posHeadCpRaw);
     out.pieceCount = enc.pieceCount;
     out.bucket8    = enc.bucket8;
     out.stmBlack   = enc.stmBlack;
@@ -2557,8 +2570,8 @@ std::optional<Evaluation> evaluate_incremental_state_impl(const Network::Impl& i
                                 / double(impl.outputScale));
 
     Evaluation out;
-    out.psqt       = Value(psqtHeadCpRaw / impl.engineValueOutputScale);
-    out.positional = Value(posHeadCpRaw / impl.engineValueOutputScale);
+    out.psqt       = impl.scale_engine_value(psqtHeadCpRaw);
+    out.positional = impl.scale_engine_value(posHeadCpRaw);
     out.pieceCount = state.pieceCount;
     out.bucket8    = state.bucket8;
     out.stmBlack   = state.stmBlack;
