@@ -66,6 +66,7 @@ namespace {
 
 constexpr int SEARCHEDLIST_CAPACITY = 32;
 constexpr int mainHistoryDefault    = 68;
+constexpr int reductionWindowScale  = 608;
 using SearchedList                  = ValueList<Move, SEARCHEDLIST_CAPACITY>;
 // (*Scalers):
 // The values with Scaler asterisks have proven non-linear scaling.
@@ -501,7 +502,8 @@ void Search::Worker::iterative_deepening() {
                 // effective increment for every four searchAgain steps (see issue #2717).
                 Depth adjustedDepth =
                   std::max(1, rootDepth - failedHighCnt - 3 * (searchAgainCounter + 1) / 4);
-                rootDelta = beta - alpha;
+                rootDelta           = beta - alpha;
+                unitWindowReduction = reductionWindowScale / rootDelta;
                 bestValue = search<Root>(rootPos, ss, alpha, beta, adjustedDepth, false);
 
                 // Bring the best move to the front. It is critical that sorting
@@ -1175,9 +1177,11 @@ moves_loop:  // When in check, search starts here
         // Calculate new depth for this move
         newDepth = depth - 1;
 
-        int delta = beta - alpha;
-
-        Depth r = reduction(improving, depth, moveCount, delta);
+        // A non-PV search keeps a unit window until it cuts off.
+        assert(PvNode || beta - alpha == 1);
+        const int window = PvNode ? (beta - alpha) * reductionWindowScale / rootDelta
+                                  : unitWindowReduction;
+        Depth r = reduction(improving, depth, moveCount, window);
 
         // Increase reduction for ttPv nodes (*Scaler)
         // Larger values scale well
@@ -1870,9 +1874,9 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     return bestValue;
 }
 
-Depth Search::Worker::reduction(bool i, Depth d, int mn, int delta) const {
+Depth Search::Worker::reduction(bool i, Depth d, int mn, int window) const {
     int reductionScale = reductions[d] * reductions[mn];
-    return reductionScale - delta * 608 / rootDelta + !i * reductionScale * 238 / 512 + 1182;
+    return reductionScale - window + !i * reductionScale * 238 / 512 + 1182;
 }
 
 // elapsed() returns the time elapsed since the search started. If the
