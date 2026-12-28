@@ -66,8 +66,17 @@ void partial_insertion_sort(ExtMove* begin, ExtMove* end, int limit) {
         {
             ExtMove tmp = *p, *q;
             *p          = *++sortedEnd;
-            for (q = sortedEnd; q != begin && *(q - 1) < tmp; --q)
+
+            // Avoid the long unroll dispatch GCC emits for these short shifts.
+#if defined(__GNUC__) && __GNUC__ >= 8
+    #pragma GCC unroll 1
+#endif
+            for (q = sortedEnd; q != begin; --q)
+            {
+                if ((q - 1)->value >= tmp.value)
+                    break;
                 *q = *(q - 1);
+            }
             *q = tmp;
         }
 }
