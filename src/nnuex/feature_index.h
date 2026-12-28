@@ -21,25 +21,26 @@ struct SquareFeatureGeom {
     int nTypes = 0;
 };
 
-inline const std::array<SquareFeatureGeom, SQUARE_NB>& square_feature_geoms() {
-    static const std::array<SquareFeatureGeom, SQUARE_NB> geoms = [] {
-        std::array<SquareFeatureGeom, SQUARE_NB> out{};
-        int                                      offset = 0;
-        for (int rank = 8; rank >= 1; --rank)
+inline constexpr std::array<SquareFeatureGeom, SQUARE_NB> SquareFeatureGeoms = [] {
+    std::array<SquareFeatureGeom, SQUARE_NB> out{};
+    int                                      offset = 0;
+    for (int rank = 8; rank >= 1; --rank)
+    {
+        const bool edge          = rank == 1 || rank == 8;
+        const int  nTypes        = edge ? 5 : 6;
+        const int  featuresPerSq = nTypes * 2;
+        for (int file = 0; file < 8; ++file)
         {
-            const bool edge          = rank == 1 || rank == 8;
-            const int  nTypes        = edge ? 5 : 6;
-            const int  featuresPerSq = nTypes * 2;
-            for (int file = 0; file < 8; ++file)
-            {
-                const Square sq = make_square(File(file), Rank(rank - 1));
-                out[std::size_t(sq)] = {offset + file * featuresPerSq, nTypes};
-            }
-            offset += 8 * featuresPerSq;
+            const Square sq = make_square(File(file), Rank(rank - 1));
+            out[std::size_t(sq)] = {offset + file * featuresPerSq, nTypes};
         }
-        return out;
-    }();
-    return geoms;
+        offset += 8 * featuresPerSq;
+    }
+    return out;
+}();
+
+constexpr const std::array<SquareFeatureGeom, SQUARE_NB>& square_feature_geoms() {
+    return SquareFeatureGeoms;
 }
 
 constexpr int piece_index_no_pawn(PieceType pt) {
@@ -86,7 +87,7 @@ constexpr std::size_t piece_square_feature_slot(Piece pc, Square sq) {
 
 inline const std::array<std::uint16_t, PIECE_NB * SQUARE_NB>& piece_square_feature_indices() {
     constexpr int kBoardFeatureCount = 736;
-    static const std::array<std::uint16_t, PIECE_NB * SQUARE_NB> indices = [] {
+    static constexpr std::array<std::uint16_t, PIECE_NB * SQUARE_NB> indices = [] {
         std::array<std::uint16_t, PIECE_NB * SQUARE_NB> out{};
         for (auto& featureIndex : out)
             featureIndex = InvalidFeatureIndex;
