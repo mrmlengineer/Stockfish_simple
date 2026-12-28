@@ -294,9 +294,12 @@ top:
         if (select([]() { return true; }))
             return *(cur - 1);
 
-        // Prepare the pointers to loop over quiets again
-        cur    = endCaptures;
-        endCur = endGenerated;
+        // Quiet generation may have been skipped before endGenerated was set.
+        if (!skipQuiets)
+        {
+            cur    = endCaptures;
+            endCur = endGenerated;
+        }
 
         ++stage;
         [[fallthrough]];
