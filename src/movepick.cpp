@@ -188,8 +188,8 @@ ExtMove* MovePicker::score(MoveList<Type>& ml) {
             const Piece     pc   = pos.moved_piece(move);
             const PieceType pt   = type_of(pc);
 
-            int value = 2 * (main[move.raw()] + pawn[pc][to]);
-            value += ch0[pc][to] + ch1[pc][to] + ch2[pc][to] + ch3[pc][to] + ch5[pc][to];
+            int value = ch0[pc][to] + ch1[pc][to] + ch2[pc][to] + ch3[pc][to] + ch5[pc][to];
+            value += 2 * (main[move.raw()] + pawn[pc][to]);
 
             if ((pos.check_squares(pt) & to) && pos.see_ge(move, -75))
                 value += 16384;
@@ -300,6 +300,21 @@ Move MovePicker::next_move() {
     case QUIET_INIT :
         if (!skipQuiets)
         {
+#ifndef NO_PREFETCH
+            // Warm the side-to-move pawn history while generating quiets.
+            // Sample each piece row at 32-square intervals (64 bytes on x86).
+            const auto& pawn = sharedHistory->pawn_entry(pos);
+            const auto* side = pawn.data() + make_piece(pos.side_to_move(), PAWN);
+    #if defined(__GNUC__) && __GNUC__ >= 8
+        #pragma GCC unroll 6
+    #endif
+            for (int i = 0; i <= KING - PAWN; ++i)
+            {
+                prefetch(&side[i][SQ_A1]);
+                prefetch(&side[i][SQ_A5]);
+            }
+#endif
+
             MoveList<QUIETS> ml(pos);
 
             endCur = endGenerated = score<QUIETS>(ml);

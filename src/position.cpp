@@ -704,6 +704,15 @@ void Position::do_move(Move                      m,
     Piece  pc       = piece_on(from);
     Piece  captured = m.type_of() == EN_PASSANT ? make_piece(them, PAWN) : piece_on(to);
 
+#ifndef NO_PREFETCH
+    // Estimate the TT address from piece movement alone. Special moves,
+    // rights and rule 50 can change it, so prefetch the final key below too.
+    const Key hint = k ^ Zobrist::psq[pc][from] ^ Zobrist::psq[pc][to]
+                   ^ Zobrist::psq[captured][to];
+    if (tt)
+        prefetch(tt->first_entry(hint));
+#endif
+
     bool checkEP = false;
 
     bool dirtyFeatureOk = true;
@@ -855,10 +864,6 @@ void Position::do_move(Move                      m,
 
     if (m.type_of() != CASTLING && m.type_of() != PROMOTION)
         add_dirty_feature(pc, to);
-
-    // If en passant is impossible, then k will not change and we can prefetch earlier
-    if (tt && !checkEP)
-        prefetch(tt->first_entry(adjust_key50(k)));
 
     if (history)
     {
