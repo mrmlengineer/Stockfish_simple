@@ -62,6 +62,7 @@ constexpr std::uint32_t kExpectedOutputs     = 2;
 constexpr std::size_t   kMaxActiveFeatures   = 32;  // board-piece features only; STM is bucket-only
 constexpr std::size_t   kPieceBucketCount    = 8;
 constexpr std::int32_t  kMaxPackedHiddenQuantizedOne = 127;
+constexpr std::int32_t  kCommonHiddenWeightScale = 64;
 constexpr std::size_t   kNnuexCacheLineSize = 64;
 
 static_assert((NNUEX_H1_POSITIONAL % 16) == 0, "NNUEX_H1_POSITIONAL must be divisible by 16");
@@ -273,6 +274,40 @@ void quantize_clip_i32_to_u8_avx2_exact(const std::int32_t* acc,
         for (std::size_t j = 0; j < count; ++j)
             out[j] =
               clip_to_hidden_q(round_div_symmetric_i64(std::int64_t(acc[j]), denom), hiddenQuantizedOne);
+        return;
+    }
+
+    // A signed saturated pack leaves the clipped result unchanged at scale 64:
+    // 32767 rounds to 512, above every supported limit. Negative values
+    // round to nonpositive values and are zeroed by the unsigned byte pack.
+    if (denom == kCommonHiddenWeightScale && (count == 16 || count == 32))
+    {
+        const auto quantize16 = [](const std::int32_t* values) {
+            const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(values));
+            const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(values + 8));
+            // mulhrs adds half a unit before the 15-bit shift.
+            constexpr int multiplier = (1 << 15) / kCommonHiddenWeightScale;
+            return _mm256_mulhrs_epi16(_mm256_packs_epi32(a, b), _mm256_set1_epi16(multiplier));
+        };
+        // The packs work within 128-bit lanes. Reorder groups of four
+        // output bytes to recover the original accumulator order.
+        const __m256i a = quantize16(acc);
+        const __m256i cap = _mm256_set1_epi8(static_cast<char>(hiddenQuantizedOne));
+        if (count == 16)
+        {
+            const __m128i bytes =
+              _mm_packus_epi16(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1));
+            const __m128i clipped = _mm_min_epu8(bytes, _mm256_castsi256_si128(cap));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out),
+                             _mm_shuffle_epi32(clipped, _MM_SHUFFLE(3, 1, 2, 0)));
+        }
+        else
+        {
+            const __m256i b = quantize16(acc + 16);
+            const __m256i bytes = _mm256_min_epu8(_mm256_packus_epi16(a, b), cap);
+            const __m256i order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out), _mm256_permutevar8x32_epi32(bytes, order));
+        }
         return;
     }
 
@@ -1454,6 +1489,7 @@ struct FeatureBundle {
 struct Network::Impl {
     Header header{};
     bool   metadataJsonPresent = false;
+    bool   integerHeads        = false;
     bool   groupH2Chunks       = false;
     int    engineValueOutputScale = kDefaultEngineValueOutputScale;
     std::int32_t psqtFtQuantizedOne       = 0;  // from metadata PSQT_FT_QUANTIZED_ONE
@@ -1474,6 +1510,28 @@ struct Network::Impl {
     CacheLineAlignedVector<std::int16_t>                  positionalHidden1Bias;
     alignas(32) std::array<std::int8_t, kExpectedPosH3> positionalOutputWeight{};
     std::int32_t                                         positionalOutputBias = 0;
+
+    void scale_heads(std::int64_t psqt, std::int64_t positional, Evaluation& out) const {
+        if (integerHeads)
+        {
+            // PSQT uses 32000/256 = 125 and positional uses 32000/9600 = 10/3, so
+            // the nearest integer is (10*x +/- 1) / 3, truncated toward zero.
+            // Combine that truncation with the engine's division by 16.
+            // PSQT fits in i32 before the side flip. Positional adds at most
+            // 32 byte products to an i32 bias. Multiplication by 32000 is
+            // exact in double and thirds stay well away from a half.
+            out.psqt       = Value(psqt * 125 / 16);
+            out.positional = Value((positional * 10 + (positional < 0 ? -1 : 1)) / 48);
+            return;
+        }
+
+        const auto psqtRaw = round_half_away_from_zero(
+          double(psqt) * double(header.labelScalePsqt) / double(psqtFtQuantizedOne));
+        const auto posRaw = round_half_away_from_zero(
+          double(positional) * double(header.labelScalePositional) / double(outputScale));
+        out.psqt       = scale_engine_value(psqtRaw);
+        out.positional = scale_engine_value(posRaw);
+    }
 
     Value scale_engine_value(std::int64_t raw) const {
         // On targets with arithmetic right shift, bias negative inputs so
@@ -1816,6 +1874,9 @@ namespace {
 bool load_payload_quantized(const std::vector<std::uint8_t>& fileBytes, Network::Impl& impl, std::string& err) {
     impl.engineValueOutputShift = log2_power_of_two(impl.engineValueOutputScale);
     const Header& h = impl.header;
+    impl.integerHeads = h.labelScalePsqt == 32000.0f && h.labelScalePositional == 32000.0f
+                     && impl.psqtFtQuantizedOne == 256 && impl.outputScale == 9600
+                     && impl.engineValueOutputScale == 16;
     std::size_t   payloadOffset = 0;
     std::size_t   payloadBytes  = 0;
     std::size_t   metaOffset    = 0;
@@ -2299,7 +2360,6 @@ bool build_alt_positional_h1_sparse_exact(const Network::Impl& impl,
 }
 
 std::optional<Evaluation> evaluate_encoded_alt_direct(const Network::Impl& impl, const EncodedFen& enc) {
-    const auto& h = impl.header;
     if (enc.bucket16 < 0 || enc.bucket16 >= int(kExpectedBucketCount) || enc.bucket8 < 0
         || enc.bucket8 >= int(kPieceBucketCount) || impl.psqtFtQuantizedOne <= 0 || impl.outputScale <= 0)
     {
@@ -2342,15 +2402,8 @@ std::optional<Evaluation> evaluate_encoded_alt_direct(const Network::Impl& impl,
     const float psqtNorm = static_cast<float>(double(psqtSignedQFt) / double(impl.psqtFtQuantizedOne));
     const float posNorm  = static_cast<float>(double(posOutAccQ) / double(impl.outputScale));
 
-    const auto psqtHeadCpRaw = round_half_away_from_zero(
-      double(psqtSignedQFt) * double(h.labelScalePsqt) / double(impl.psqtFtQuantizedOne));
-    const auto posHeadCpRaw =
-      round_half_away_from_zero(double(posOutAccQ) * double(h.labelScalePositional)
-                                / double(impl.outputScale));
-
     Evaluation out;
-    out.psqt       = impl.scale_engine_value(psqtHeadCpRaw);
-    out.positional = impl.scale_engine_value(posHeadCpRaw);
+    impl.scale_heads(psqtSignedQFt, posOutAccQ, out);
     out.pieceCount = enc.pieceCount;
     out.bucket8    = enc.bucket8;
     out.stmBlack   = enc.stmBlack;
@@ -2534,7 +2587,6 @@ bool advance_incremental_state_null_from_meta_impl(const Network::Impl&,
 
 std::optional<Evaluation> evaluate_incremental_state_impl(const Network::Impl& impl,
                                                           const IncrementalState& state) {
-    const auto& h = impl.header;
     if (!state.valid || state.bucket16 < 0 || state.bucket16 >= int(kExpectedBucketCount)
         || state.bucket8 < 0 || state.bucket8 >= int(kPieceBucketCount))
     {
@@ -2542,19 +2594,26 @@ std::optional<Evaluation> evaluate_incremental_state_impl(const Network::Impl& i
     }
 
     const auto& posB = impl.positionalBuckets[std::size_t(state.bucket16)];
-    std::array<std::uint8_t, kExpectedPosH2> posH2{};
-    std::array<std::uint8_t, kExpectedPosH3> posH3{};
+    // Expose the common scale and clipping limit as constants across all
+    // three stages. The loaded lane bound remains necessary in both paths.
+    const auto positional = [&](int scale, int maxQ, bool grouped) {
+        std::array<std::uint8_t, kExpectedPosH2> posH2{};
+        std::array<std::uint8_t, kExpectedPosH3> posH3{};
 
-    std::int64_t    posOutAccQ = 0;
-    dense_layer_clip_q_fixed_out16<kExpectedH1Pos>(
-      state.positionalH1Clip.data(), posB.h2Weight.data(), posB.h2WeightPacked4.data(),
-      posB.h2Bias.data(), impl.weightScaleHidden, impl.hiddenQuantizedOne, impl.groupH2Chunks,
-      posH2.data());
-    dense_layer_clip_q_fixed_out32<kExpectedPosH2>(
-      posH2.data(), posB.h3Weight.data(), posB.h3WeightPacked4.data(), posB.h3Bias.data(),
-      impl.weightScaleHidden, impl.hiddenQuantizedOne, posH3.data());
-    posOutAccQ = dense_output_acc_q_fixed_32(posH3.data(), impl.positionalOutputWeight.data(),
-                                             impl.positionalOutputBias, impl.hiddenQuantizedOne);
+        dense_layer_clip_q_fixed_out16<kExpectedH1Pos>(
+          state.positionalH1Clip.data(), posB.h2Weight.data(), posB.h2WeightPacked4.data(),
+          posB.h2Bias.data(), scale, maxQ, grouped, posH2.data());
+        dense_layer_clip_q_fixed_out32<kExpectedPosH2>(
+          posH2.data(), posB.h3Weight.data(), posB.h3WeightPacked4.data(), posB.h3Bias.data(),
+          scale, maxQ, posH3.data());
+        return dense_output_acc_q_fixed_32(posH3.data(), impl.positionalOutputWeight.data(),
+                                          impl.positionalOutputBias, maxQ);
+    };
+    const bool standard = impl.groupH2Chunks && impl.weightScaleHidden == kCommonHiddenWeightScale
+                       && impl.hiddenQuantizedOne == kMaxPackedHiddenQuantizedOne;
+    const auto posOutAccQ =
+      standard ? positional(kCommonHiddenWeightScale, kMaxPackedHiddenQuantizedOne, true)
+               : positional(impl.weightScaleHidden, impl.hiddenQuantizedOne, impl.groupH2Chunks);
 
     const std::int64_t psqtSignedQFt =
       state.stmBlack ? -std::int64_t(state.psqtBucketAcc[std::size_t(state.bucket8)])
@@ -2563,15 +2622,8 @@ std::optional<Evaluation> evaluate_incremental_state_impl(const Network::Impl& i
     const float psqtNorm = static_cast<float>(double(psqtSignedQFt) / double(impl.psqtFtQuantizedOne));
     const float posNorm  = static_cast<float>(double(posOutAccQ) / double(impl.outputScale));
 
-    const auto psqtHeadCpRaw = round_half_away_from_zero(
-      double(psqtSignedQFt) * double(h.labelScalePsqt) / double(impl.psqtFtQuantizedOne));
-    const auto posHeadCpRaw =
-      round_half_away_from_zero(double(posOutAccQ) * double(h.labelScalePositional)
-                                / double(impl.outputScale));
-
     Evaluation out;
-    out.psqt       = impl.scale_engine_value(psqtHeadCpRaw);
-    out.positional = impl.scale_engine_value(posHeadCpRaw);
+    impl.scale_heads(psqtSignedQFt, posOutAccQ, out);
     out.pieceCount = state.pieceCount;
     out.bucket8    = state.bucket8;
     out.stmBlack   = state.stmBlack;
