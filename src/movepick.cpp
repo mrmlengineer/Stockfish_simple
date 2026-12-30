@@ -19,6 +19,7 @@
 #include "movepick.h"
 
 #include <cassert>
+#include <cstddef>
 #include <limits>
 #include <utility>
 
@@ -57,28 +58,43 @@ enum Stages {
 };
 
 
-// Sort moves in descending order up to and including a given limit.
-// The order of moves smaller than the limit is left unspecified.
-void partial_insertion_sort(ExtMove* begin, ExtMove* end, int limit) {
+constexpr int quiet_sort_limit(Depth depth) { return -3560 * depth; }
 
-    for (ExtMove *sortedEnd = begin, *p = begin + 1; p < end; ++p)
-        if (p->value >= limit)
-        {
-            ExtMove tmp = *p, *q;
-            *p          = *++sortedEnd;
+// Insert after equal scores and move the displaced tail entry into p.
+// Picking also depends on the order of the moves below the limit.
+inline void insert_move(ExtMove* begin, ExtMove*& sortedEnd, ExtMove* p) {
+    ExtMove tmp = *p, *q;
+    *p          = *++sortedEnd;
 
-            // Avoid the long unroll dispatch GCC emits for these short shifts.
+    // Avoid the long unroll dispatch GCC emits for these short shifts.
 #if defined(__GNUC__) && __GNUC__ >= 8
     #pragma GCC unroll 1
 #endif
-            for (q = sortedEnd; q != begin; --q)
-            {
-                if ((q - 1)->value >= tmp.value)
-                    break;
-                *q = *(q - 1);
-            }
-            *q = tmp;
-        }
+    for (q = sortedEnd; q != begin; --q)
+    {
+        if ((q - 1)->value >= tmp.value)
+            break;
+        *q = *(q - 1);
+    }
+    *q = tmp;
+}
+
+void partial_insertion_sort(ExtMove* begin, ExtMove* end, int limit) {
+    for (ExtMove *sortedEnd = begin, *p = begin + 1; p < end; ++p)
+        if (p->value >= limit)
+            insert_move(begin, sortedEnd, p);
+}
+
+// Consume the qualifying moves in generation order. The first move is
+// always in the sorted prefix, whether or not its score meets the limit.
+void sort_quiets(ExtMove* begin, ExtMove* end, int limit, Bitboard mask) {
+    if (end - begin > 64)
+        return partial_insertion_sort(begin, end, limit);
+
+    ExtMove* sortedEnd = begin;
+    mask &= ~Bitboard(1);
+    while (mask)
+        insert_move(begin, sortedEnd, begin + pop_lsb(mask));
 }
 
 }  // namespace
@@ -135,11 +151,17 @@ ExtMove* MovePicker::score(MoveList<Type>& ml) {
 
     static_assert(Type == CAPTURES || Type == QUIETS || Type == EVASIONS, "Wrong type");
 
+    assert(ml.size() <= std::size_t(moves + MAX_MOVES - cur));
+
     const Color us = pos.side_to_move();
     ExtMove*    it = cur;
 
     if constexpr (Type == QUIETS)
     {
+        Bitboard  mask  = 0;
+        unsigned  index = 0;
+        const int limit = quiet_sort_limit(depth);
+
         Bitboard threatByLesser[KING + 1];
         threatByLesser[PAWN]   = 0;
         threatByLesser[KNIGHT] = threatByLesser[BISHOP] = pos.attacks_by<PAWN>(~us);
@@ -179,10 +201,14 @@ ExtMove* MovePicker::score(MoveList<Type>& ml) {
             if (low)
                 value += 8 * (*low)[move.raw()] / (1 + ply);
 
+            // Bound the shift even for long lists, which discard the mask.
+            mask |= Bitboard(value >= limit) << (index++ & 63);
             *it       = move;
             it->value = value;
             ++it;
         }
+
+        sort_quiets(cur, it, limit, mask);
     }
     else
     {
@@ -230,7 +256,7 @@ Move MovePicker::select(Pred filter) {
 Move MovePicker::next_move() {
 
     constexpr int goodQuietThreshold = -14000;
-top:
+
     switch (stage)
     {
 
@@ -251,7 +277,12 @@ top:
 
         partial_insertion_sort(cur, endCur, std::numeric_limits<int>::min());
         ++stage;
-        goto top;
+        if (stage == QCAPTURE)
+            goto next_capture;
+        if (stage == PROBCUT)
+            goto probcut;
+        assert(stage == GOOD_CAPTURE);
+        [[fallthrough]];
     }
 
     case GOOD_CAPTURE :
@@ -272,16 +303,28 @@ top:
             MoveList<QUIETS> ml(pos);
 
             endCur = endGenerated = score<QUIETS>(ml);
-
-            partial_insertion_sort(cur, endCur, -3560 * depth);
         }
 
         ++stage;
         [[fallthrough]];
 
     case GOOD_QUIET :
-        if (!skipQuiets && select([&]() { return cur->value > goodQuietThreshold; }))
-            return *(cur - 1);
+        if (!skipQuiets)
+        {
+            while (cur < endCur && cur->value > goodQuietThreshold)
+            {
+                Move m = *cur++;
+                if (m != ttMove)
+                    return m;
+            }
+
+            // When all good quiets qualify for sorting, BAD_QUIET can
+            // resume here. Otherwise the tail may still contain good moves.
+            if (quiet_sort_limit(depth) <= goodQuietThreshold)
+                endCaptures = cur;
+            else if (select([&]() { return cur->value > goodQuietThreshold; }))
+                return *(cur - 1);
+        }
 
         // Prepare the pointers to loop over the bad captures
         cur    = moves;
@@ -323,9 +366,11 @@ top:
 
     case EVASION :
     case QCAPTURE :
+next_capture:
         return select([]() { return true; });
 
     case PROBCUT :
+probcut:
         return select([&]() { return pos.see_ge(*cur, threshold); });
     }
 
