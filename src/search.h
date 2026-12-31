@@ -34,7 +34,6 @@
 
 #include "history.h"
 #include "misc.h"
-#include "nnuex/diff_stack.h"
 #include "nnuex/network.h"
 #include "numa.h"
 #include "position.h"
@@ -311,10 +310,11 @@ class Worker {
     void undo_move(Position& pos, const Move move);
     void undo_null_move(Position& pos);
     void reset_nnuex_incremental_stack();
-    void push_nnuex_incremental_move(const Position& posAfterMove, Move move, const DirtyPiece& dirtyPiece);
-    void push_nnuex_incremental_null(const Position& posAfterNull);
     void pop_nnuex_incremental();
-    bool materialize_nnuex_incremental_top(const Position& pos, Eval::NNUEX::IncrementalState*& inc);
+    const Eval::NNUEX::IncrementalState* rebuild_nnuex_incremental_top(
+      const Position& pos, const Eval::NNUEX::Network& net);
+    const Eval::NNUEX::IncrementalState* materialize_nnuex_incremental_top(
+      const Position& pos, const Eval::NNUEX::Network& net);
 
     // This is the main search function, for both PV and non-PV nodes
     template<NodeType nodeType>
@@ -372,16 +372,15 @@ class Worker {
         Eval::NNUEX::IncrementalState state{};
         Move                          move = Move::none();
         DirtyPiece                    dirtyPiece{};
-        Key                           key      = 0;
-        bool                          computed = false;
-        bool                          isNull   = false;
+        Key                           key  = 0;
     };
 
-    // Used by NNUEX
-    Eval::NNUEX::PieceDiffStack<>                         nnuexDiffs;
-    static constexpr std::size_t                          nnuexAccumulatorCapacity = std::size_t(MAX_PLY) + 1;
+    // Workers never move, so the cursor can point into this array.
+    // It is null until a search installs its root at slot zero.
+    // Every move, including a null move, then owns one entry.
+    static constexpr std::size_t nnuexAccumulatorCapacity = std::size_t(MAX_PLY) + 1;
     std::array<NNUEXAccumulatorEntry, nnuexAccumulatorCapacity> nnuexAccumulatorStack{};
-    std::size_t                                           nnuexAccumulatorSize = 0;
+    NNUEXAccumulatorEntry* nnuexTop = nullptr;
 
     friend class Stockfish::ThreadPool;
     friend class SearchManager;

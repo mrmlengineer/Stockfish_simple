@@ -1478,14 +1478,6 @@ std::optional<Evaluation> evaluate_incremental_state_impl(const Network::Impl& i
 
 }  // namespace
 
-// Per-feature pointer bundle: resolves one feature index to both weight domains.
-// Used by the incremental move-advance path to avoid separate positional/PSQT
-// row lookups for the same dirty operation.
-struct FeatureBundle {
-    const std::int16_t* positionalH1 = nullptr;
-    const std::int16_t* psqt8        = nullptr;
-};
-
 struct Network::Impl {
     Header header{};
     bool   metadataJsonPresent = false;
@@ -2009,17 +2001,8 @@ const std::int16_t* psqt_bucket_feature_row(const Network::Impl& impl, int featu
     return impl.psqtBucketOutputWeight.data() + std::size_t(featureIndex) * kPieceBucketCount;
 }
 
-FeatureBundle compute_feature_bundle(const Network::Impl& impl, int featureIndex) {
-    if (featureIndex < 0 || featureIndex >= int(kReservedStmFeatureIndex))
-        return {};
-    return {
-        impl.positionalHidden1Weight.data() + std::size_t(featureIndex) * kExpectedH1Pos,
-        impl.psqtBucketOutputWeight.data()  + std::size_t(featureIndex) * kPieceBucketCount
-    };
-}
-
 template<std::size_t RowCount>
-bool fused_positional_h1_update_rows_exact(
+void fused_positional_h1_update_rows_exact(
   const std::array<std::int16_t, kExpectedH1Pos>& prevH1Pre,
   const std::array<const std::int16_t*, RowCount>& rows,
   const std::array<int, RowCount>& signs,
@@ -2029,17 +2012,9 @@ bool fused_positional_h1_update_rows_exact(
   std::int16_t mulhrsK,
   std::array<std::int16_t, kExpectedH1Pos>& nextH1Pre,
   std::array<std::uint8_t, kExpectedH1Pos>& nextH1Clip) {
-    for (const auto* row : rows)
-        if (!row)
-            return false;
-
 #if NNUEX_HAS_AVX2_INTRINSICS
     if (ftQuantizedOne > 0 && hiddenQuantizedOne > 0 && hiddenQuantizedOne <= 255)
     {
-        const __m256i zero16    = _mm256_setzero_si256();
-        const __m256i hiddenQ32 = _mm256_set1_epi32(hiddenQuantizedOne);
-        const __m256i half32    = _mm256_set1_epi32(ftQuantizedOne / 2);
-
         if (mulhrsK > 0)
         {
             // i16-only clip/quantize via vpmulhrsw: no i32 widening needed.
@@ -2061,6 +2036,7 @@ bool fused_positional_h1_update_rows_exact(
                 clip_pack_store_h1_block_mulhrs(nextH1Clip.data(), j, acc, mulhrsKVec, hiddenQuantizedOne);
             }
 
+            const __m256i zero16 = _mm256_setzero_si256();
             for (; j < kExpectedH1Pos; j += kH1VectorWidth)
             {
                 __m256i acc = _mm256_loadu_si256(
@@ -2090,11 +2066,15 @@ bool fused_positional_h1_update_rows_exact(
                 _mm_storeu_si128(reinterpret_cast<__m128i*>(nextH1Clip.data() + j), p8);
             }
 
-            return true;
+            return;
         }
 
         if (ftShift > 0)
         {
+            const __m256i zero16    = _mm256_setzero_si256();
+            const __m256i hiddenQ32 = _mm256_set1_epi32(hiddenQuantizedOne);
+            const __m256i half32    = _mm256_set1_epi32(ftQuantizedOne / 2);
+
             // Fallback: i16 accumulation + i32 widening shift clip/quantize.
             // Used when mulhrsK overflows i16.
             const __m128i shift128 = _mm_cvtsi32_si128(ftShift);
@@ -2153,9 +2133,8 @@ bool fused_positional_h1_update_rows_exact(
                 _mm_storeu_si128(reinterpret_cast<__m128i*>(nextH1Clip.data() + j), p8);
             }
 
-            return true;
+            return;
         }
-
     }
 #endif
 
@@ -2171,20 +2150,14 @@ bool fused_positional_h1_update_rows_exact(
           round_div_symmetric_i64(std::int64_t(pos) * hiddenQuantizedOne, ftQuantizedOne);
         nextH1Clip[j] = clip_to_hidden_q(scaled, hiddenQuantizedOne);
     }
-
-    return true;
 }
 
 template<std::size_t RowCount>
-bool fused_psqt_bucket_update_rows_exact(
+void fused_psqt_bucket_update_rows_exact(
   const std::array<std::int32_t, kPieceBucketCount>& prevAcc,
   const std::array<const std::int16_t*, RowCount>&   rows,
   const std::array<int, RowCount>&                   signs,
   std::array<std::int32_t, kPieceBucketCount>&       nextAcc) {
-    for (const auto* row : rows)
-        if (!row)
-            return false;
-
     for (std::size_t b = 0; b < kPieceBucketCount; ++b)
     {
         std::int32_t acc = prevAcc[b];
@@ -2192,7 +2165,6 @@ bool fused_psqt_bucket_update_rows_exact(
             acc += signs[i] * std::int32_t(rows[i][b]);
         nextAcc[b] = acc;
     }
-    return true;
 }
 
 bool build_alt_positional_h1_sparse_exact(const Network::Impl& impl,
@@ -2450,6 +2422,36 @@ bool build_incremental_state_from_encoded(const Network::Impl& impl,
     return true;
 }
 
+template<int... Signs>
+bool apply_dirty_rows(const Network::Impl&    impl,
+                      const DirtyPiece&       dirtyPiece,
+                      const IncrementalState& prev,
+                      IncrementalState&       next) {
+    // Resolve the used operations once, before either kernel writes its result.
+    constexpr std::size_t count = sizeof...(Signs);
+    static_assert(count >= 2 && count <= DirtyPiece::MaxOps);
+    assert(std::size_t(dirtyPiece.opCount) == count);
+    constexpr std::array<int, count> signs{Signs...};
+    std::array<const std::int16_t*, count> h1;
+    std::array<const std::int16_t*, count> psqt;
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        const std::size_t index = dirtyPiece.ops[i].featureIndex;
+        if (index >= kReservedStmFeatureIndex)
+            return false;
+        h1[i]   = impl.positionalHidden1Weight.data() + index * kExpectedH1Pos;
+        psqt[i] = impl.psqtBucketOutputWeight.data() + index * kPieceBucketCount;
+        assert(h1[i] && psqt[i]);
+    }
+
+    fused_positional_h1_update_rows_exact(
+      prev.positionalH1Pre, h1, signs, impl.positionalFtQuantizedOne,
+      impl.hiddenQuantizedOne, impl.positionalFtShift, impl.positionalMulhrsK,
+      next.positionalH1Pre, next.positionalH1Clip);
+    fused_psqt_bucket_update_rows_exact(prev.psqtBucketAcc, psqt, signs, next.psqtBucketAcc);
+    return true;
+}
+
 bool advance_incremental_state_from_meta_impl(const Network::Impl&   impl,
                                               Move                   move,
                                               const DirtyPiece&      dirtyPiece,
@@ -2465,88 +2467,29 @@ bool advance_incremental_state_from_meta_impl(const Network::Impl&   impl,
     next.valid = false;
 
     (void) move;
-    if (dirtyPiece.pc == NO_PIECE || dirtyPiece.opCount < 2
-        || std::size_t(dirtyPiece.opCount) > DirtyPiece::MaxOps)
+    if (dirtyPiece.pc == NO_PIECE)
         return false;
     if (dirtyPiece.pieceCountDelta < -1 || dirtyPiece.pieceCountDelta > 0)
         return false;
-    if (dirtyPiece.ops[0].featureIndex == InvalidFeatureIndex)
+
+    // A zero-width build can have no storage for positional rows.
+    if (kExpectedH1Pos == 0 && !impl.positionalHidden1Weight.data())
         return false;
 
-    const int  nextStmBlack = prev.stmBlack ^ 1;
+    const int nextStmBlack = prev.stmBlack ^ 1;
 
     bool ok = false;
     switch (dirtyPiece.opCount)
     {
     case 2:
-    {
-        if (dirtyPiece.ops[1].featureIndex == InvalidFeatureIndex)
-            return false;
-
-        const auto b0 = compute_feature_bundle(impl, int(dirtyPiece.ops[0].featureIndex));
-        const auto b1 = compute_feature_bundle(impl, int(dirtyPiece.ops[1].featureIndex));
-        if (!b0.positionalH1 || !b1.positionalH1)
-            return false;
-
-        ok = fused_positional_h1_update_rows_exact<2>(
-               prev.positionalH1Pre, {b0.positionalH1, b1.positionalH1}, {-1, +1},
-               impl.positionalFtQuantizedOne,
-               impl.hiddenQuantizedOne, impl.positionalFtShift, impl.positionalMulhrsK,
-               next.positionalH1Pre, next.positionalH1Clip)
-          && fused_psqt_bucket_update_rows_exact<2>(
-               prev.psqtBucketAcc, {b0.psqt8, b1.psqt8}, {-1, +1}, next.psqtBucketAcc);
+        ok = apply_dirty_rows<-1, +1>(impl, dirtyPiece, prev, next);
         break;
-    }
     case 3:
-    {
-        if (dirtyPiece.ops[1].featureIndex == InvalidFeatureIndex
-            || dirtyPiece.ops[2].featureIndex == InvalidFeatureIndex)
-            return false;
-
-        const auto b0 = compute_feature_bundle(impl, int(dirtyPiece.ops[0].featureIndex));
-        const auto b1 = compute_feature_bundle(impl, int(dirtyPiece.ops[1].featureIndex));
-        const auto b2 = compute_feature_bundle(impl, int(dirtyPiece.ops[2].featureIndex));
-        if (!b0.positionalH1 || !b1.positionalH1 || !b2.positionalH1)
-            return false;
-
-        ok = fused_positional_h1_update_rows_exact<3>(
-               prev.positionalH1Pre,
-               {b0.positionalH1, b1.positionalH1, b2.positionalH1}, {-1, -1, +1},
-               impl.positionalFtQuantizedOne,
-               impl.hiddenQuantizedOne, impl.positionalFtShift, impl.positionalMulhrsK,
-               next.positionalH1Pre, next.positionalH1Clip)
-          && fused_psqt_bucket_update_rows_exact<3>(
-               prev.psqtBucketAcc, {b0.psqt8, b1.psqt8, b2.psqt8}, {-1, -1, +1},
-               next.psqtBucketAcc);
+        ok = apply_dirty_rows<-1, -1, +1>(impl, dirtyPiece, prev, next);
         break;
-    }
     case 4:
-    {
-        if (dirtyPiece.ops[1].featureIndex == InvalidFeatureIndex
-            || dirtyPiece.ops[2].featureIndex == InvalidFeatureIndex
-            || dirtyPiece.ops[3].featureIndex == InvalidFeatureIndex)
-            return false;
-
-        const auto b0 = compute_feature_bundle(impl, int(dirtyPiece.ops[0].featureIndex));
-        const auto b1 = compute_feature_bundle(impl, int(dirtyPiece.ops[1].featureIndex));
-        const auto b2 = compute_feature_bundle(impl, int(dirtyPiece.ops[2].featureIndex));
-        const auto b3 = compute_feature_bundle(impl, int(dirtyPiece.ops[3].featureIndex));
-        if (!b0.positionalH1 || !b1.positionalH1 || !b2.positionalH1 || !b3.positionalH1)
-            return false;
-
-        ok = fused_positional_h1_update_rows_exact<4>(
-               prev.positionalH1Pre,
-               {b0.positionalH1, b1.positionalH1, b2.positionalH1, b3.positionalH1},
-               {-1, +1, -1, +1},
-               impl.positionalFtQuantizedOne, impl.hiddenQuantizedOne,
-               impl.positionalFtShift, impl.positionalMulhrsK,
-               next.positionalH1Pre, next.positionalH1Clip)
-          && fused_psqt_bucket_update_rows_exact<4>(
-               prev.psqtBucketAcc,
-               {b0.psqt8, b1.psqt8, b2.psqt8, b3.psqt8}, {-1, +1, -1, +1},
-               next.psqtBucketAcc);
+        ok = apply_dirty_rows<-1, +1, -1, +1>(impl, dirtyPiece, prev, next);
         break;
-    }
     default:
         return false;
     }

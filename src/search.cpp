@@ -180,107 +180,50 @@ void Search::Worker::ensure_network_replicated() {
 }
 
 void Search::Worker::reset_nnuex_incremental_stack() {
-    nnuexAccumulatorSize = 0;
-    nnuexAccumulatorSize = 1;
-    auto& root = nnuexAccumulatorStack[0];
-    root.computed    = false;
-    root.state.valid = false;
-    root.key  = rootPos.key();
-    auto& net = nnuex[numaAccessToken];
-    const bool ok = net.build_incremental_state(rootPos, root.state);
-    root.computed = ok && root.state.valid && root.state.key == root.key;
-    if (!root.computed)
-        root.state.valid = false;
-}
-
-void Search::Worker::push_nnuex_incremental_move(const Position&  posAfterMove,
-                                                 Move             move,
-                                                 const DirtyPiece& dirtyPiece) {
-    if (nnuexAccumulatorSize == 0)
-        return;
-    assert(nnuexAccumulatorSize < nnuexAccumulatorStack.size());
-
-    auto&      next           = nnuexAccumulatorStack[nnuexAccumulatorSize];
-    next.computed             = false;
-    next.state.valid          = false;
-    next.move                 = move;
-    next.dirtyPiece           = dirtyPiece;
-    next.key                  = posAfterMove.key();
-    next.isNull               = false;
-
-    ++nnuexAccumulatorSize;
-}
-
-void Search::Worker::push_nnuex_incremental_null(const Position& posAfterNull) {
-    if (nnuexAccumulatorSize == 0)
-        return;
-    assert(nnuexAccumulatorSize < nnuexAccumulatorStack.size());
-
-    auto&      next           = nnuexAccumulatorStack[nnuexAccumulatorSize];
-    next.computed             = false;
-    next.state.valid          = false;
-    next.key                  = posAfterNull.key();
-    next.isNull               = true;
-
-    ++nnuexAccumulatorSize;
+    nnuexTop = nnuexAccumulatorStack.data();
+    rebuild_nnuex_incremental_top(rootPos, nnuex[numaAccessToken]);
 }
 
 void Search::Worker::pop_nnuex_incremental() {
-    if (nnuexAccumulatorSize > 1)
-        --nnuexAccumulatorSize;
+    if (nnuexTop && nnuexTop != nnuexAccumulatorStack.data())
+        --nnuexTop;
 }
 
-bool Search::Worker::materialize_nnuex_incremental_top(const Position&                  pos,
-                                                       NNUEX::IncrementalState*& inc) {
-    inc = nullptr;
-    if (nnuexAccumulatorSize == 0)
-        return false;
+const NNUEX::IncrementalState* Search::Worker::rebuild_nnuex_incremental_top(
+  const Position& pos, const NNUEX::Network& net) {
+    auto& top = *nnuexTop;
+    top.state.valid = false;
+    const bool rebuilt = net.build_incremental_state(pos, top.state);
+    top.key         = pos.key();
+    top.state.valid = rebuilt && top.state.valid && top.state.key == top.key;
+    return top.state.valid ? &top.state : nullptr;
+}
 
-    auto& net = nnuex[numaAccessToken];
-    auto& top = nnuexAccumulatorStack[nnuexAccumulatorSize - 1];
+const NNUEX::IncrementalState* Search::Worker::materialize_nnuex_incremental_top(
+  const Position& pos, const NNUEX::Network& net) {
+    if (!nnuexTop)
+        return nullptr;
 
-    auto rebuild_top = [&]() {
-        const bool rebuilt = net.build_incremental_state(pos, top.state);
-        top.key      = pos.key();
-        top.computed = rebuilt && top.state.valid && top.state.key == top.key;
-        if (!top.computed)
-            top.state.valid = false;
-        return top.computed;
-    };
+    auto& top = *nnuexTop;
+    if (top.state.valid && top.state.key == pos.key())
+        return &top.state;
 
-    if (top.computed && top.state.valid && top.state.key == pos.key())
+    // Replay forward from the nearest valid ancestor with a matching key.
+    auto* entry = &top;
+    while (!entry->state.valid || entry->state.key != entry->key)
     {
-        inc = &top.state;
-        return true;
+        if (entry == nnuexAccumulatorStack.data())
+            return rebuild_nnuex_incremental_top(pos, net);
+        --entry;
     }
 
-    // Most replay chains are short. Avoid GCC's eight-way unroll dispatch.
-    std::size_t begin = nnuexAccumulatorSize;
-#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 8
-    #pragma GCC unroll 1
-#endif
-    while (begin > 0)
+    while (entry != &top)
     {
-        const auto& entry = nnuexAccumulatorStack[begin - 1];
-        if (entry.computed && entry.state.valid && entry.state.key == entry.key)
-            break;
-        --begin;
-    }
-
-    if (begin == 0)
-    {
-        if (rebuild_top())
-            inc = &top.state;
-        return inc != nullptr;
-    }
-
-    for (std::size_t idx = begin; idx < nnuexAccumulatorSize; ++idx)
-    {
-        const auto& prev = nnuexAccumulatorStack[idx - 1];
-        auto&       next = nnuexAccumulatorStack[idx];
+        const auto& prev = *entry;
+        auto&       next = *++entry;
         bool        ok   = false;
 
-        if (next.isNull)
+        if (next.move == Move::null())
         {
             ok = net.advance_incremental_state_null_from_meta(prev.state, next.key, next.state);
         }
@@ -290,29 +233,17 @@ bool Search::Worker::materialize_nnuex_incremental_top(const Position&          
                                                          next.key, next.state);
         }
 
-        next.computed = ok && next.state.valid && next.state.key == next.key;
-        if (!next.computed)
+        if (!ok || !next.state.valid || next.state.key != next.key)
         {
             next.state.valid = false;
-            if (rebuild_top())
-                inc = &top.state;
-            return inc != nullptr;
+            return rebuild_nnuex_incremental_top(pos, net);
         }
     }
 
-    if (top.computed && top.state.valid && top.state.key == pos.key())
-    {
-        inc = &top.state;
-        return true;
-    }
-
-    if (rebuild_top())
-        inc = &top.state;
-    return inc != nullptr;
+    return top.state.key == pos.key() ? &top.state : rebuild_nnuex_incremental_top(pos, net);
 }
 
 void Search::Worker::start_searching() {
-    nnuexDiffs.reset();
     reset_nnuex_incremental_stack();
 
     // Non-main threads go directly to iterative_deepening()
@@ -691,9 +622,18 @@ void Search::Worker::do_move(Position&    pos,
     // Preferable over fetch_add to avoid locking instructions
     nodes.store(nodes.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
 
-    DirtyPiece& dirtyPiece = nnuexDiffs.push();
+    // Use the root slot as scratch when the stack is inactive.
+    assert(nnuexTop != &nnuexAccumulatorStack.back());
+    auto& next       = nnuexTop ? nnuexTop[1] : nnuexAccumulatorStack.front();
+    auto& dirtyPiece = next.dirtyPiece;
     pos.do_move(move, st, givesCheck, dirtyPiece, &tt, &sharedHistory);
-    push_nnuex_incremental_move(pos, move, dirtyPiece);
+    if (nnuexTop)
+    {
+        nnuexTop         = &next;
+        next.state.valid = false;
+        next.move        = move;
+        next.key         = pos.key();
+    }
 
     if (ss != nullptr)
     {
@@ -707,7 +647,14 @@ void Search::Worker::do_move(Position&    pos,
 
 void Search::Worker::do_null_move(Position& pos, StateInfo& st, Stack* const ss) {
     pos.do_null_move(st, tt);
-    push_nnuex_incremental_null(pos);
+    if (nnuexTop)
+    {
+        assert(nnuexTop != &nnuexAccumulatorStack.back());
+        auto& next       = *++nnuexTop;
+        next.state.valid = false;
+        next.key         = pos.key();
+        next.move        = Move::null();
+    }
     ss->currentMove                   = Move::null();
     ss->continuationHistory           = &continuationHistory[0][0][NO_PIECE][0];
     ss->continuationCorrectionHistory = &continuationCorrectionHistory[NO_PIECE][0];
@@ -715,7 +662,6 @@ void Search::Worker::do_null_move(Position& pos, StateInfo& st, Stack* const ss)
 
 void Search::Worker::undo_move(Position& pos, const Move move) {
     pos.undo_move(move);
-    nnuexDiffs.pop();
     (void) move;
     pop_nnuex_incremental();
 }
@@ -736,7 +682,7 @@ void Search::Worker::clear() {
     sharedHistory.pawnHistory.clear_range(-1238, numaThreadIdx, numaTotal);
 
     ttMoveHistory = 0;
-    nnuexAccumulatorSize = 0;
+    nnuexTop      = nullptr;
 
     for (auto& to : continuationCorrectionHistory)
         for (auto& h : to)
@@ -750,8 +696,6 @@ void Search::Worker::clear() {
 
     for (size_t i = 1; i < reductions.size(); ++i)
         reductions[i] = int(2747 / 128.0 * std::log(i));
-
-    nnuexDiffs.reset();
 }
 
 
@@ -1901,8 +1845,7 @@ TimePoint Search::Worker::elapsed_time() const { return main_manager()->tm.elaps
 Value Search::Worker::evaluate(const Position& pos) {
     auto& net = nnuex[numaAccessToken];
 
-    NNUEX::IncrementalState* inc = nullptr;
-    materialize_nnuex_incremental_top(pos, inc);
+    const auto* inc = materialize_nnuex_incremental_top(pos, net);
 
     return NNUEX::evaluate(net, pos, inc, optimism[pos.side_to_move()]);
 }
