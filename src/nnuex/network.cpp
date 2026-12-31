@@ -439,6 +439,169 @@ bool can_group_h2_chunks(const std::int8_t* packed) {
     return true;
 }
 
+// H2 can widen after eight chunks instead of four if each 16-bit lane
+// stays in range. Split each 96-input tile into three sets of eight
+// four-byte chunks. These sets were chosen to satisfy the bound on the
+// default network. Use fixed displacements instead of shuffling inputs
+// or weights, and check the actual packed weights on every load.
+constexpr std::array<unsigned, 24> kH2Order{
+  0, 1, 2, 8, 9, 10, 11, 17,
+  3, 4, 5, 6, 12, 16, 18, 19,
+  7, 13, 14, 15, 20, 21, 22, 23};
+constexpr unsigned kH2Part = 8;
+static_assert(kExpectedPosH2 == 16 && kH2Order.size() == 3 * kH2Part);
+static_assert([] {
+    bool used[kH2Order.size()]{};
+    for (auto k : kH2Order)
+    {
+        if (k >= kH2Order.size() || used[k])
+            return false;
+        used[k] = true;
+    }
+    return true;
+}(), "Each input chunk must contribute exactly once");
+
+template<std::size_t InputDim>
+bool can_split_h2(const std::int8_t* packed) {
+    if constexpr (InputDim % (4 * kH2Order.size()) != 0)
+        return false;
+    constexpr int limit = std::numeric_limits<std::int16_t>::max() / kMaxPackedHiddenQuantizedOne;
+    for (std::size_t c = 0; c < InputDim / 4; c += kH2Order.size())
+        for (std::size_t i = 0; i < kH2Order.size(); i += kH2Part)
+            for (int lane = 0; lane < 64; lane += 2)
+            {
+                int positive = 0, negative = 0;
+                for (std::size_t j = 0; j < kH2Part; ++j)
+                    for (int k = 0; k < 2; ++k)
+                    {
+                        const int w = packed[(c + kH2Order[i + j]) * 64 + lane + k];
+                        positive += std::max(w, 0);
+                        negative += std::max(-w, 0);
+                    }
+                if (positive > limit || negative > limit)
+                    return false;
+            }
+    return true;
+}
+
+template<std::size_t InputDim>
+void split_h2(const std::uint8_t* input, const std::int8_t* packed,
+              const std::int32_t* bias, int scale, int maxQ, std::uint8_t* out) {
+    auto lo = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bias));
+    auto hi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bias + 8));
+    for (std::size_t c = 0; c + kH2Order.size() <= InputDim / 4; c += kH2Order.size())
+    {
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 8
+        #pragma GCC unroll 3
+#endif
+        for (std::size_t i = 0; i < kH2Order.size(); i += kH2Part)
+        {
+            auto a = _mm256_setzero_si256();
+            auto b = _mm256_setzero_si256();
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 8
+            #pragma GCC unroll 8
+#endif
+            for (std::size_t j = 0; j < kH2Part; ++j)
+            {
+                const auto k = c + kH2Order[i + j];
+                std::int32_t w;
+                std::memcpy(&w, input + k * 4, sizeof(w));
+                const auto x = _mm256_set1_epi32(w);
+                const auto* row = packed + k * 64;
+                const auto u = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row));
+                const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + 32));
+                // Each sign sum is at most 258, so even a prefix fits
+                // in a signed word (258 * 127 = 32766). Saturating adds
+                // limit reassociation and avoid spills with GCC 13.
+                a = _mm256_adds_epi16(a, _mm256_maddubs_epi16(x, u));
+                b = _mm256_adds_epi16(b, _mm256_maddubs_epi16(x, v));
+            }
+            lo = _mm256_add_epi32(lo, _mm256_madd_epi16(a, _mm256_set1_epi16(1)));
+            hi = _mm256_add_epi32(hi, _mm256_madd_epi16(b, _mm256_set1_epi16(1)));
+        }
+    }
+    alignas(32) std::int32_t acc[16];
+    _mm256_store_si256(reinterpret_cast<__m256i*>(acc), lo);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(acc + 8), hi);
+    quantize_clip_i32_to_u8_avx2_exact(acc, 16, scale, maxQ, out);
+}
+
+// Each bit assigns one input dword to one of two partial sums. The
+// assignment can differ across vectors of eight output neurons. This
+// lets them reuse broadcasts while imposing separate lane bounds.
+template<std::size_t In, std::size_t Tile, unsigned... Masks>
+struct Interleaved {
+    static constexpr std::array<unsigned, sizeof...(Masks)> order{Masks...};
+    static constexpr std::size_t Width = order.size();
+    static constexpr std::size_t Out = 8 * Width;
+    static_assert(Tile > 0 && Tile <= 16 && In % (4 * Tile) == 0);
+
+    static bool fits(const std::int8_t* packed) {
+        constexpr int limit = std::numeric_limits<std::int16_t>::max() / kMaxPackedHiddenQuantizedOne;
+        for (std::size_t c = 0; c + Tile <= In / 4; c += Tile)
+            for (std::size_t lane = 0; lane < Out * 4; lane += 2)
+            {
+                int positive[2]{}, negative[2]{};
+                for (std::size_t j = 0; j < Tile; ++j)
+                {
+                    const auto group = (order[lane / 32] >> j) & 1;
+                    for (int k = 0; k < 2; ++k)
+                    {
+                        const int w = packed[(c + j) * (Out * 4) + lane + k];
+                        positive[group] += std::max(w, 0);
+                        negative[group] += std::max(-w, 0);
+                    }
+                    if (positive[group] > limit || negative[group] > limit)
+                        return false;
+                }
+            }
+        return true;
+    }
+
+    static void evaluate(const std::uint8_t* input, const std::int8_t* packed,
+                         const std::int32_t* bias, std::uint8_t* out) {
+        __m256i sums[Width];
+        for (std::size_t v = 0; v < Width; ++v)
+            sums[v] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bias + v * 8));
+        const auto ones = _mm256_set1_epi16(1);
+        for (std::size_t c = 0; c + Tile <= In / 4; c += Tile)
+        {
+            __m256i partial[Width][2]{};
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 8
+            #pragma GCC unroll 16
+#endif
+            for (std::size_t j = 0; j < Tile; ++j)
+            {
+                std::int32_t x;
+                std::memcpy(&x, input + (c + j) * 4, sizeof(x));
+                const auto broadcast = _mm256_set1_epi32(x);
+                for (std::size_t v = 0; v < Width; ++v)
+                {
+                    const auto* row = packed + (c + j) * (Out * 4) + v * 32;
+                    const auto w = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row));
+                    const auto product = _mm256_maddubs_epi16(broadcast, w);
+                    auto& sum = partial[v][(order[v] >> j) & 1];
+                    // fits() rules out saturation even for a prefix.
+                    sum = _mm256_adds_epi16(sum, product);
+                }
+            }
+            for (std::size_t v = 0; v < Width; ++v)
+                for (int g = 0; g < 2; ++g)
+                    sums[v] = _mm256_add_epi32(sums[v], _mm256_madd_epi16(partial[v][g], ones));
+        }
+        alignas(32) std::int32_t acc[Out];
+        for (std::size_t v = 0; v < Width; ++v)
+            _mm256_store_si256(reinterpret_cast<__m256i*>(acc + v * 8), sums[v]);
+        quantize_clip_i32_to_u8_avx2_exact(acc, Out, kCommonHiddenWeightScale,
+                                           kMaxPackedHiddenQuantizedOne, out);
+    }
+};
+
+// Pair dwords (0,2) and (1,3), except in outputs 8-15 where
+// (0,1) and (2,3) meet the bound on the embedded network.
+using PairedH3 = Interleaved<kExpectedPosH2, 4, 0b0101, 0b0011, 0b0101, 0b0101>;
+static_assert(PairedH3::Out == kExpectedPosH3);
+
 template<std::size_t InputDim, std::size_t ChunksPerSum>
 void dense_layer_clip_q_avx2_packed_out16(const std::uint8_t* input,
                                           const std::int8_t*  weightPacked4,
@@ -1483,6 +1646,8 @@ struct Network::Impl {
     bool   metadataJsonPresent = false;
     bool   integerHeads        = false;
     bool   groupH2Chunks       = false;
+    bool   pairedH3            = false;
+    bool   splitH2             = false;
     int    engineValueOutputScale = kDefaultEngineValueOutputScale;
     std::int32_t psqtFtQuantizedOne       = 0;  // from metadata PSQT_FT_QUANTIZED_ONE
     std::int32_t positionalFtQuantizedOne = 0;  // from metadata POSITIONAL_FT_QUANTIZED_ONE
@@ -1910,6 +2075,8 @@ bool load_payload_quantized(const std::vector<std::uint8_t>& fileBytes, Network:
 
 #if NNUEX_HAS_AVX2_INTRINSICS
     impl.groupH2Chunks = true;
+    impl.pairedH3 = true;
+    impl.splitH2 = true;
 #endif
     for (auto& b : impl.positionalBuckets)
     {
@@ -1925,6 +2092,8 @@ bool load_payload_quantized(const std::vector<std::uint8_t>& fileBytes, Network:
         prepack_weight_rows_to_chunk4<kExpectedPosH2, kExpectedPosH3>(b.h3Weight, b.h3WeightPacked4);
 #if NNUEX_HAS_AVX2_INTRINSICS
         impl.groupH2Chunks = impl.groupH2Chunks && can_group_h2_chunks(b.h2WeightPacked4.data());
+        impl.pairedH3 = impl.pairedH3 && PairedH3::fits(b.h3WeightPacked4.data());
+        impl.splitH2 = impl.splitH2 && can_split_h2<kExpectedH1Pos>(b.h2WeightPacked4.data());
 #endif
     }
 
@@ -2538,25 +2707,41 @@ std::optional<Evaluation> evaluate_incremental_state_impl(const Network::Impl& i
 
     const auto& posB = impl.positionalBuckets[std::size_t(state.bucket16)];
     // Expose the common scale and clipping limit as constants across all
-    // three stages. The loaded lane bound remains necessary in both paths.
-    const auto positional = [&](int scale, int maxQ, bool grouped) {
+    // three stages. Every grouping has its own load-time lane check.
+    const auto positional = [&](int scale, int maxQ, [[maybe_unused]] bool pairedH3) {
         std::array<std::uint8_t, kExpectedPosH2> posH2{};
         std::array<std::uint8_t, kExpectedPosH3> posH3{};
 
-        dense_layer_clip_q_fixed_out16<kExpectedH1Pos>(
-          state.positionalH1Clip.data(), posB.h2Weight.data(), posB.h2WeightPacked4.data(),
-          posB.h2Bias.data(), scale, maxQ, grouped, posH2.data());
-        dense_layer_clip_q_fixed_out32<kExpectedPosH2>(
-          posH2.data(), posB.h3Weight.data(), posB.h3WeightPacked4.data(), posB.h3Bias.data(),
-          scale, maxQ, posH3.data());
+#if NNUEX_HAS_AVX2_INTRINSICS
+        if (impl.splitH2)
+            split_h2<kExpectedH1Pos>(
+              state.positionalH1Clip.data(), posB.h2WeightPacked4.data(), posB.h2Bias.data(),
+              scale, maxQ, posH2.data());
+        else
+#endif
+            dense_layer_clip_q_fixed_out16<kExpectedH1Pos>(
+              state.positionalH1Clip.data(), posB.h2Weight.data(), posB.h2WeightPacked4.data(),
+              posB.h2Bias.data(), scale, maxQ, impl.groupH2Chunks, posH2.data());
+#if NNUEX_HAS_AVX2_INTRINSICS
+        if (pairedH3)
+            PairedH3::evaluate(posH2.data(), posB.h3WeightPacked4.data(), posB.h3Bias.data(),
+                               posH3.data());
+        else
+#endif
+            dense_layer_clip_q_fixed_out32<kExpectedPosH2>(
+              posH2.data(), posB.h3Weight.data(), posB.h3WeightPacked4.data(), posB.h3Bias.data(),
+              scale, maxQ, posH3.data());
         return dense_output_acc_q_fixed_32(posH3.data(), impl.positionalOutputWeight.data(),
                                           impl.positionalOutputBias, maxQ);
     };
-    const bool standard = impl.groupH2Chunks && impl.weightScaleHidden == kCommonHiddenWeightScale
+    // Restrict paired H3 to the existing common-scale specialization.
+    // Split H2 uses its own weight check and works at any supported scale.
+    const bool standard = impl.pairedH3 && impl.groupH2Chunks
+                       && impl.weightScaleHidden == kCommonHiddenWeightScale
                        && impl.hiddenQuantizedOne == kMaxPackedHiddenQuantizedOne;
     const auto posOutAccQ =
       standard ? positional(kCommonHiddenWeightScale, kMaxPackedHiddenQuantizedOne, true)
-               : positional(impl.weightScaleHidden, impl.hiddenQuantizedOne, impl.groupH2Chunks);
+               : positional(impl.weightScaleHidden, impl.hiddenQuantizedOne, false);
 
     const std::int64_t psqtSignedQFt =
       state.stmBlack ? -std::int64_t(state.psqtBucketAcc[std::size_t(state.bucket8)])
