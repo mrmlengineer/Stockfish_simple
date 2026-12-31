@@ -26,6 +26,7 @@
 #include "bitboard.h"
 #include "misc.h"
 #include "position.h"
+#include "search.h"
 
 namespace Stockfish {
 
@@ -111,14 +112,14 @@ MovePicker::MovePicker(const Position&              p,
                        const ButterflyHistory*      mh,
                        const LowPlyHistory*         lph,
                        const CapturePieceToHistory* cph,
-                       const PieceToHistory**       ch,
+                       const Search::Stack*         ss,
                        const SharedHistories*       sh,
                        int                          pl) :
     pos(p),
     mainHistory(mh),
     lowPlyHistory(lph),
     captureHistory(cph),
-    continuationHistory(ch),
+    frames(ss),
     sharedHistory(sh),
     ttMove(ttm),
     depth(d),
@@ -159,7 +160,6 @@ ExtMove* MovePicker::score(MoveList<Type>& ml) {
     if constexpr (Type == QUIETS)
     {
         Bitboard  mask  = 0;
-        unsigned  index = 0;
         const int limit = quiet_sort_limit(depth);
 
         Bitboard threatByLesser[KING + 1];
@@ -174,11 +174,11 @@ ExtMove* MovePicker::score(MoveList<Type>& ml) {
         // history load inside the loop for each move.
         const auto& main = (*mainHistory)[us];
         const auto& pawn = sharedHistory->pawn_entry(pos);
-        const auto& ch0  = *continuationHistory[0];
-        const auto& ch1  = *continuationHistory[1];
-        const auto& ch2  = *continuationHistory[2];
-        const auto& ch3  = *continuationHistory[3];
-        const auto& ch5  = *continuationHistory[5];
+        const auto& ch0  = *frames[-1].continuationHistory;
+        const auto& ch1  = *frames[-2].continuationHistory;
+        const auto& ch2  = *frames[-3].continuationHistory;
+        const auto& ch3  = *frames[-4].continuationHistory;
+        const auto& ch5  = *frames[-6].continuationHistory;
         const auto* low  = ply < LOW_PLY_HISTORY_SIZE ? &(*lowPlyHistory)[ply] : nullptr;
 
         for (Move move : ml)
@@ -201,13 +201,15 @@ ExtMove* MovePicker::score(MoveList<Type>& ml) {
             if (low)
                 value += 8 * (*low)[move.raw()] / (1 + ply);
 
-            // Bound the shift even for long lists, which discard the mask.
-            mask |= Bitboard(value >= limit) << (index++ & 63);
+            mask = (mask >> 1) | (Bitboard(value >= limit) << 63);
             *it       = move;
             it->value = value;
             ++it;
         }
 
+        // For up to 64 quiets, align each bit with its generation index.
+        // Longer lists ignore the mask. Bound the shift even for an empty list.
+        mask >>= (64u - unsigned(ml.size())) & 63;
         sort_quiets(cur, it, limit, mask);
     }
     else
@@ -227,7 +229,7 @@ ExtMove* MovePicker::score(MoveList<Type>& ml) {
             else if (pos.capture_stage(move))
                 m.value = PieceValue[capturedPiece] + (1 << 28);
             else
-                m.value = (*mainHistory)[us][move.raw()] + (*continuationHistory[0])[pc][to];
+                m.value = (*mainHistory)[us][move.raw()] + (*frames[-1].continuationHistory)[pc][to];
         }
     }
 
