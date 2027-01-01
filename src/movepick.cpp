@@ -18,10 +18,17 @@
 
 #include "movepick.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
+#include <cstring>
 #include <limits>
 #include <utility>
+
+#if defined(USE_AVX2) && (defined(__AVX2__) || defined(_M_AVX2))
+    #include <immintrin.h>
+    #define RANK_QUIETS_AVX2
+#endif
 
 #include "bitboard.h"
 #include "misc.h"
@@ -86,16 +93,85 @@ void partial_insertion_sort(ExtMove* begin, ExtMove* end, int limit) {
             insert_move(begin, sortedEnd, p);
 }
 
+#if defined(RANK_QUIETS_AVX2)
+// Keep the aligned scratch arrays out of repeated next_move() calls.
+    #if defined(__GNUC__)
+__attribute__((noinline))
+    #endif
+void rank_quiets(ExtMove* begin, Bitboard mask) {
+    static_assert(sizeof(int) == 4 && std::numeric_limits<int>::digits == 31);
+    assert(mask && !(mask & 1));
+
+    // Replay the displacements in generation order. Before each insertion,
+    // insert_move has only sorted slots before i. Deferring the sort
+    // therefore leaves the displaced record at i unchanged.
+    ExtMove         record[64];
+    alignas(32) int key[64];
+    const int       count  = 1 + popcount(mask);
+    const int       blocks = (count + 7) / 8;
+    _mm256_store_si256(reinterpret_cast<__m256i*>(key + 8 * (blocks - 1)),
+                       _mm256_set1_epi32(std::numeric_limits<int>::min()));
+
+    // Rank by 64 * score + (63 - i), so earlier moves win ties. Form
+    // the bits unsigned and check all scores together. After biasing,
+    // a signed 26-bit score has no bits set above the low 26.
+    unsigned range = 0;
+    auto save = [&](int i, const ExtMove& item) {
+        record[i]            = item;
+        const unsigned score = unsigned(item.value);
+        range |= score + (1u << 25);
+        const unsigned bits = (score << 6) | unsigned(63 - i);
+        std::memcpy(key + i, &bits, sizeof(bits));
+    };
+
+    save(0, *begin);
+    for (int i = 1; mask; ++i)
+    {
+        ExtMove* p = begin + pop_lsb(mask);
+        save(i, *p);
+        *p = begin[i];
+    }
+
+    if (range >= (1u << 26))
+    {
+        // Restore the prefix in generation order. The tail is already final.
+        std::copy_n(record, count, begin);
+        return partial_insertion_sort(begin, begin + count, std::numeric_limits<int>::min());
+    }
+
+    // Each distinct key has a unique rank. Padding at INT_MIN cannot
+    // outrank any real key. Compare eight candidates at a time.
+    for (int i = 0; i < count; ++i)
+    {
+        const __m256i current = _mm256_set1_epi32(key[i]);
+        int           index   = 0;
+        for (int k = 0; k < blocks; ++k)
+        {
+            const auto row = _mm256_load_si256(reinterpret_cast<const __m256i*>(key + 8 * k));
+            const auto gt  = _mm256_cmpgt_epi32(row, current);
+            index += popcount(unsigned(_mm256_movemask_ps(_mm256_castsi256_ps(gt))));
+        }
+        begin[index] = record[i];
+    }
+}
+#endif
+
 // Consume the qualifying moves in generation order. The first move is
 // always in the sorted prefix, whether or not its score meets the limit.
 void sort_quiets(ExtMove* begin, ExtMove* end, int limit, Bitboard mask) {
     if (end - begin > 64)
         return partial_insertion_sort(begin, end, limit);
 
-    ExtMove* sortedEnd = begin;
+    assert(end - begin == 64 || !(mask >> (end - begin)));
     mask &= ~Bitboard(1);
+#if defined(RANK_QUIETS_AVX2)
+    if (mask)
+        rank_quiets(begin, mask);
+#else
+    ExtMove* sortedEnd = begin;
     while (mask)
         insert_move(begin, sortedEnd, begin + pop_lsb(mask));
+#endif
 }
 
 }  // namespace
