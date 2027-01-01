@@ -1196,8 +1196,13 @@ moves_loop:  // When in check, search starts here
 
                 lmrDepth = std::max(lmrDepth, 0);
 
-                // Prune moves with negative SEE
-                if (!pos.see_ge(move, -25 * lmrDepth * lmrDepth))
+                // Special moves pass nonpositive SEE thresholds. For a normal
+                // quiet, a newly uncovered attack on the destination must come
+                // from a slider already attacking the origin.
+                const int      margin    = 25 * lmrDepth * lmrDepth;
+                const Bitboard endpoints = move.from_sq() | move.to_sq();
+                if ((mp.quiet_threats() & endpoints) && PieceValue[movedPiece] > margin
+                    && !pos.see_ge(move, -margin))
                     continue;
             }
         }

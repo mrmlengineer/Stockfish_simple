@@ -53,6 +53,7 @@ class MovePicker {
     MovePicker(const Position&, Move, int, const CapturePieceToHistory*);
     Move next_move();
     void skip_quiet_moves();
+    Bitboard quiet_threats() const { return quietThreats; }
 
    private:
     template<typename Pred>
@@ -69,6 +70,9 @@ class MovePicker {
     // Borrow the current search frame and its six initialized predecessors.
     const Search::Stack*         frames;
     const SharedHistories*       sharedHistory;
+    // Assume both squares are threatened until quiet scoring builds the attack map.
+    // TT moves and evasions can reach pruning without it.
+    Bitboard                     quietThreats = ~Bitboard(0);
     Move                         ttMove;
     ExtMove *                    cur, *endCur, *endBadCaptures, *endCaptures, *endGenerated;
     int                          stage;

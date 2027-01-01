@@ -1141,18 +1141,53 @@ bool Position::see_ge(Move m, int threshold) const {
 
     assert(piece_on(from) != NO_PIECE);
 
-    int swap = PieceValue[piece_on(to)] - threshold;
-    if (swap < 0)
+    const int taken = PieceValue[piece_on(to)];
+    if (threshold > taken)
         return false;
 
-    swap = PieceValue[piece_on(from)] - swap;
-    if (swap <= 0)
+    const int net = taken - PieceValue[piece_on(from)];
+    if (threshold <= net)
         return true;
 
+    // Only now subtract, so even extreme thresholds leave swap in [1, mover value].
+    int swap = threshold - net;
+
     assert(color_of(piece_on(from)) == sideToMove);
-    Bitboard occupied  = pieces() ^ from ^ to;  // xoring to is important for pinned piece logic
-    Color    stm       = sideToMove;
-    Bitboard attackers = attackers_to(to, occupied);
+    Bitboard occupied = pieces() ^ from ^ to;  // xoring to is important for pinned piece logic
+    Color    stm      = sideToMove;
+
+    // Bound the available replies before the two slider lookups.
+    const Bitboard them    = pieces(~stm);
+    const Bitboard ortho   = attacks_bb<ROOK>(to) & pieces(ROOK, QUEEN);
+    const Bitboard diag    = attacks_bb<BISHOP>(to) & pieces(BISHOP, QUEEN);
+    const Bitboard pawns   = ((attacks_bb<PAWN>(to, BLACK) & pieces(WHITE))
+                            | (attacks_bb<PAWN>(to, WHITE) & pieces(BLACK)))
+                           & pieces(PAWN);
+    const Bitboard knights = attacks_bb<KNIGHT>(to) & pieces(KNIGHT);
+    const Bitboard kings   = attacks_bb<KING>(to) & pieces(KING);
+
+    // Non-sliders and adjacent sliders attack directly. Any slider on
+    // the right ray could become an attacker as pieces are removed.
+    const Bitboard direct   = pawns | knights | kings | ((ortho | diag) & attacks_bb<KING>(to));
+    const Bitboard possible = (direct | ortho | diag) & occupied;
+    if (!(possible & them))
+        return true;
+
+    // If even an opened line cannot supply a defender, any direct
+    // recapture wins. A pawn or knight cheaper than swap also wins
+    // immediately, since the first attacker chosen costs at most that much.
+    static_assert(PawnValue < KnightValue);
+    // Negating each condition as an unsigned bitboard selects all bits or none.
+    const Bitboard losing = (direct & -Bitboard(!(possible & pieces(stm))))
+                          | (pawns & -Bitboard(swap > PawnValue))
+                          | (knights & -Bitboard(swap > KnightValue));
+    // Count only definite replies here. Leave possible pins to the loop.
+    if (losing & them & ~blockers_for_king(~stm))
+        return false;
+
+    Bitboard attackers = pawns | knights | kings
+                       | (attacks_bb<ROOK>(to, occupied) & pieces(ROOK, QUEEN))
+                       | (attacks_bb<BISHOP>(to, occupied) & pieces(BISHOP, QUEEN));
     Bitboard stmAttackers, bb;
     int      res = 1;
 
