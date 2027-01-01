@@ -484,9 +484,10 @@ bool can_split_h2(const std::int8_t* packed) {
     return true;
 }
 
+// Both callers supply a 32-byte aligned buffer for the 16 dwords.
 template<std::size_t InputDim>
-void split_h2(const std::uint8_t* input, const std::int8_t* packed,
-              const std::int32_t* bias, int scale, int maxQ, std::uint8_t* out) {
+void sum_h2(const std::uint8_t* input, const std::int8_t* packed,
+            const std::int32_t* bias, std::int32_t* acc) {
     auto lo = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bias));
     auto hi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bias + 8));
     for (std::size_t c = 0; c + kH2Order.size() <= InputDim / 4; c += kH2Order.size())
@@ -520,87 +521,115 @@ void split_h2(const std::uint8_t* input, const std::int8_t* packed,
             hi = _mm256_add_epi32(hi, _mm256_madd_epi16(b, _mm256_set1_epi16(1)));
         }
     }
-    alignas(32) std::int32_t acc[16];
     _mm256_store_si256(reinterpret_cast<__m256i*>(acc), lo);
     _mm256_store_si256(reinterpret_cast<__m256i*>(acc + 8), hi);
+}
+
+template<std::size_t InputDim>
+void split_h2(const std::uint8_t* input, const std::int8_t* packed,
+              const std::int32_t* bias, int scale, int maxQ, std::uint8_t* out) {
+    alignas(32) std::int32_t acc[16];
+    sum_h2<InputDim>(input, packed, bias, acc);
     quantize_clip_i32_to_u8_avx2_exact(acc, 16, scale, maxQ, out);
 }
 
-// Each bit assigns one input dword to one of two partial sums. The
-// assignment can differ across vectors of eight output neurons. This
-// lets them reuse broadcasts while imposing separate lane bounds.
-template<std::size_t In, std::size_t Tile, unsigned... Masks>
-struct Interleaved {
-    static constexpr std::array<unsigned, sizeof...(Masks)> order{Masks...};
-    static constexpr std::size_t Width = order.size();
-    static constexpr std::size_t Out = 8 * Width;
-    static_assert(Tile > 0 && Tile <= 16 && In % (4 * Tile) == 0);
+inline __m256i pack_h2(const std::int32_t* acc) {
+    const auto lo = _mm256_load_si256(reinterpret_cast<const __m256i*>(acc));
+    const auto hi = _mm256_load_si256(reinterpret_cast<const __m256i*>(acc + 8));
+    // After unsigned saturation, ((x >> 5) + 1) >> 1 rounds x / 64.
+    // 65535 still rounds to 1024, well above the signed pack's cap of 127.
+    const auto value = _mm256_packus_epi32(lo, hi);
+    const auto rounded = _mm256_avg_epu16(_mm256_srli_epi16(value, 5), _mm256_setzero_si256());
+    return _mm256_packs_epi16(rounded, rounded);
+}
 
-    static bool fits(const std::int8_t* packed) {
-        constexpr int limit = std::numeric_limits<std::int16_t>::max() / kMaxPackedHiddenQuantizedOne;
-        for (std::size_t c = 0; c + Tile <= In / 4; c += Tile)
-            for (std::size_t lane = 0; lane < Out * 4; lane += 2)
-            {
-                int positive[2]{}, negative[2]{};
-                for (std::size_t j = 0; j < Tile; ++j)
+inline std::int32_t sum_lanes(__m256i laneSums32) {
+    // Horizontal reduction in register (avoids store-to-load forwarding).
+    const __m128i lo = _mm256_castsi256_si128(laneSums32);
+    const __m128i hi = _mm256_extracti128_si256(laneSums32, 1);
+    __m128i sum128 = _mm_add_epi32(lo, hi);
+    sum128 = _mm_add_epi32(sum128, _mm_srli_si128(sum128, 8));
+    sum128 = _mm_add_epi32(sum128, _mm_srli_si128(sum128, 4));
+    return _mm_cvtsi128_si32(sum128);
+}
+
+// At scale 64 and q127, accumulate H3 in two signed words per
+// output. Split the bias plus a rounding constant between them.
+// A shift of +16 activation units makes the default network's negative
+// totals fit. Check every loaded bucket and undo the shift in the head.
+struct WordH3 {
+    static_assert(kExpectedPosH2 == 16 && kExpectedPosH3 == 32);
+    static_assert(kCommonHiddenWeightScale == 64 && kMaxPackedHiddenQuantizedOne == 127);
+    static constexpr int adjustment = 16;
+    static constexpr int offset = adjustment * kCommonHiddenWeightScale + kCommonHiddenWeightScale / 2;
+
+    static_assert(adjustment >= -512 && adjustment + kMaxPackedHiddenQuantizedOne <= 511);
+    alignas(32) std::array<std::int16_t, 64> start{};
+
+    bool prepare(const std::int8_t* packed, const std::int32_t* bias) {
+        for (int j = 0; j < 32; ++j)
+        {
+            // Each dword contributes bytes 0,1 to one sum and 2,3 to the
+            // other. Bound both signs for any prefix and inputs in [0,127].
+            int low[2] = {-32768, -32768}, high[2] = {32767, 32767};
+            for (int c = 0; c < 4; ++c)
+                for (int i = 0; i < 4; ++i)
                 {
-                    const auto group = (order[lane / 32] >> j) & 1;
-                    for (int k = 0; k < 2; ++k)
-                    {
-                        const int w = packed[(c + j) * (Out * 4) + lane + k];
-                        positive[group] += std::max(w, 0);
-                        negative[group] += std::max(-w, 0);
-                    }
-                    if (positive[group] > limit || negative[group] > limit)
-                        return false;
+                    const int w = packed[c * 128 + 4 * j + i];
+                    low[i / 2] += 127 * std::max(-w, 0);
+                    high[i / 2] -= 127 * std::max(w, 0);
                 }
-            }
+
+            const auto total = std::int64_t(bias[j]) + offset;
+            if (low[0] > high[0] || low[1] > high[1]
+                || total < low[0] + low[1] || total > high[0] + high[1])
+                return false;
+
+            // Smallest first word that leaves the second in its interval.
+            const auto first = std::max<std::int64_t>(low[0], total - high[1]);
+            start[2 * j] = std::int16_t(first);
+            start[2 * j + 1] = std::int16_t(total - first);
+        }
         return true;
     }
 
-    static void evaluate(const std::uint8_t* input, const std::int8_t* packed,
-                         const std::int32_t* bias, std::uint8_t* out) {
-        __m256i sums[Width];
-        for (std::size_t v = 0; v < Width; ++v)
-            sums[v] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bias + v * 8));
-        const auto ones = _mm256_set1_epi16(1);
-        for (std::size_t c = 0; c + Tile <= In / 4; c += Tile)
+    sf_always_inline std::int32_t evaluate(__m256i input, const std::int8_t* packed,
+                                           const std::int16_t* output) const {
+        __m256i sums[4];
+        for (int v = 0; v < 4; ++v)
+            sums[v] = _mm256_load_si256(reinterpret_cast<const __m256i*>(start.data() + v * 16));
+        for (int j = 0; j < 4; ++j)
         {
-            __m256i partial[Width][2]{};
-#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 8
-            #pragma GCC unroll 16
-#endif
-            for (std::size_t j = 0; j < Tile; ++j)
+            // The lane-local packs give dwords 0 2 0 2 | 1 3 1 3.
+            const auto index = _mm256_set1_epi32((j % 2) * 4 + j / 2);
+            const auto broadcast = _mm256_permutevar8x32_epi32(input, index);
+            for (int v = 0; v < 4; ++v)
             {
-                std::int32_t x;
-                std::memcpy(&x, input + (c + j) * 4, sizeof(x));
-                const auto broadcast = _mm256_set1_epi32(x);
-                for (std::size_t v = 0; v < Width; ++v)
-                {
-                    const auto* row = packed + (c + j) * (Out * 4) + v * 32;
-                    const auto w = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row));
-                    const auto product = _mm256_maddubs_epi16(broadcast, w);
-                    auto& sum = partial[v][(order[v] >> j) & 1];
-                    // fits() rules out saturation even for a prefix.
-                    sum = _mm256_adds_epi16(sum, product);
-                }
+                const auto* row = packed + j * 128 + v * 32;
+                const auto w = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row));
+                // Each product pair fits (-32512 to 32258), and prepare()
+                // ensures each biased prefix also fits a signed word.
+                sums[v] = _mm256_add_epi16(sums[v], _mm256_maddubs_epi16(broadcast, w));
             }
-            for (std::size_t v = 0; v < Width; ++v)
-                for (int g = 0; g < 2; ++g)
-                    sums[v] = _mm256_add_epi32(sums[v], _mm256_madd_epi16(partial[v][g], ones));
         }
-        alignas(32) std::int32_t acc[Out];
-        for (std::size_t v = 0; v < Width; ++v)
-            _mm256_store_si256(reinterpret_cast<__m256i*>(acc + v * 8), sums[v]);
-        quantize_clip_i32_to_u8_avx2_exact(acc, Out, kCommonHiddenWeightScale,
-                                           kMaxPackedHiddenQuantizedOne, out);
+
+        // The shifted words include the adjustment. Saturating the
+        // horizontal add gives -512 or 511 after shifting, outside [16,143].
+        const auto reduce = [](__m256i a, __m256i b) {
+            const auto sum = _mm256_hadds_epi16(a, b);
+            const auto value = _mm256_srai_epi16(sum, 6);
+            const auto lo = _mm256_set1_epi16(adjustment);
+            const auto hi = _mm256_set1_epi16(adjustment + kMaxPackedHiddenQuantizedOne);
+            return _mm256_min_epi16(_mm256_max_epi16(value, lo), hi);
+        };
+        const auto a      = reduce(sums[0], sums[1]);
+        const auto b      = reduce(sums[2], sums[3]);
+        const auto first  = _mm256_load_si256(reinterpret_cast<const __m256i*>(output));
+        const auto second = _mm256_load_si256(reinterpret_cast<const __m256i*>(output + 16));
+        // Even all 32 absolute products total at most 32 * 143 * 128.
+        return sum_lanes(_mm256_add_epi32(_mm256_madd_epi16(a, first), _mm256_madd_epi16(b, second)));
     }
 };
-
-// Pair dwords (0,2) and (1,3), except in outputs 8-15 where
-// (0,1) and (2,3) meet the bound on the embedded network.
-using PairedH3 = Interleaved<kExpectedPosH2, 4, 0b0101, 0b0011, 0b0101, 0b0101>;
-static_assert(PairedH3::Out == kExpectedPosH3);
 
 template<std::size_t InputDim, std::size_t ChunksPerSum>
 void dense_layer_clip_q_avx2_packed_out16(const std::uint8_t* input,
@@ -775,13 +804,7 @@ std::int64_t dense_output_acc_q_fixed_32(const std::uint8_t* input,
         const __m256i pairSums16 = _mm256_maddubs_epi16(inVec, wVec);
         const __m256i laneSums32 = _mm256_madd_epi16(pairSums16, _mm256_set1_epi16(1));
 
-        // Horizontal reduction in register (avoids store-to-load forwarding).
-        const __m128i lo = _mm256_castsi256_si128(laneSums32);
-        const __m128i hi = _mm256_extracti128_si256(laneSums32, 1);
-        __m128i sum128 = _mm_add_epi32(lo, hi);
-        sum128 = _mm_add_epi32(sum128, _mm_srli_si128(sum128, 8));
-        sum128 = _mm_add_epi32(sum128, _mm_srli_si128(sum128, 4));
-        acc += _mm_cvtsi128_si32(sum128);
+        acc += sum_lanes(laneSums32);
         return acc;
     }
 #endif
@@ -1603,6 +1626,9 @@ struct BucketLayers {
     // dst[(chunk * OutDim + out) * 4 + lane] = src[(chunk * 4 + lane) * OutDim + out]
     alignas(32) std::array<std::int8_t, (InDim / 4) * H2Dim * 4> h2WeightPacked4{};
     alignas(32) std::array<std::int8_t, (H2Dim / 4) * H3Dim * 4> h3WeightPacked4{};
+#if NNUEX_HAS_AVX2_INTRINSICS
+    WordH3 wordH3;
+#endif
 };
 
 struct EncodedFen {
@@ -1646,7 +1672,7 @@ struct Network::Impl {
     bool   metadataJsonPresent = false;
     bool   integerHeads        = false;
     bool   groupH2Chunks       = false;
-    bool   pairedH3            = false;
+    bool   useWordH3           = false;
     bool   splitH2             = false;
     int    engineValueOutputScale = kDefaultEngineValueOutputScale;
     std::int32_t psqtFtQuantizedOne       = 0;  // from metadata PSQT_FT_QUANTIZED_ONE
@@ -1667,6 +1693,10 @@ struct Network::Impl {
     CacheLineAlignedVector<std::int16_t>                  positionalHidden1Bias;
     alignas(32) std::array<std::int8_t, kExpectedPosH3> positionalOutputWeight{};
     std::int32_t                                         positionalOutputBias = 0;
+#if NNUEX_HAS_AVX2_INTRINSICS
+    alignas(32) std::array<std::int16_t, kExpectedPosH3> wordOutputWeight{};
+    std::int64_t wordOutputBias = 0;
+#endif
 
     void scale_heads(std::int64_t psqt, std::int64_t positional, Evaluation& out) const {
         if (integerHeads)
@@ -2075,7 +2105,7 @@ bool load_payload_quantized(const std::vector<std::uint8_t>& fileBytes, Network:
 
 #if NNUEX_HAS_AVX2_INTRINSICS
     impl.groupH2Chunks = true;
-    impl.pairedH3 = true;
+    impl.useWordH3 = true;
     impl.splitH2 = true;
 #endif
     for (auto& b : impl.positionalBuckets)
@@ -2092,7 +2122,7 @@ bool load_payload_quantized(const std::vector<std::uint8_t>& fileBytes, Network:
         prepack_weight_rows_to_chunk4<kExpectedPosH2, kExpectedPosH3>(b.h3Weight, b.h3WeightPacked4);
 #if NNUEX_HAS_AVX2_INTRINSICS
         impl.groupH2Chunks = impl.groupH2Chunks && can_group_h2_chunks(b.h2WeightPacked4.data());
-        impl.pairedH3 = impl.pairedH3 && PairedH3::fits(b.h3WeightPacked4.data());
+        impl.useWordH3 = impl.useWordH3 && b.wordH3.prepare(b.h3WeightPacked4.data(), b.h3Bias.data());
         impl.splitH2 = impl.splitH2 && can_split_h2<kExpectedH1Pos>(b.h2WeightPacked4.data());
 #endif
     }
@@ -2103,6 +2133,21 @@ bool load_payload_quantized(const std::vector<std::uint8_t>& fileBytes, Network:
         err = "Failed reading output tensors";
         return false;
     }
+
+#if NNUEX_HAS_AVX2_INTRINSICS
+    // Pair the widened output weights with the lane-local horizontal
+    // sums in WordH3. Each group of 16 uses dwords 0 2 1 3. Remove
+    // the activation shift in the widened bias, which can exceed int32.
+    impl.wordOutputBias = impl.positionalOutputBias;
+    for (int j = 0; j < 32; ++j)
+    {
+        const auto w = impl.positionalOutputWeight[j];
+        // Exchange bits 2 and 3 while preserving the block and byte index.
+        const int index = (j / 16) * 16 + (j % 4) + (j / 4 % 2) * 8 + (j / 8 % 2) * 4;
+        impl.wordOutputWeight[index] = w;
+        impl.wordOutputBias -= WordH3::adjustment * w;
+    }
+#endif
 
     if (rd.remaining() != 0)
     {
@@ -2708,11 +2753,20 @@ std::optional<Evaluation> evaluate_incremental_state_impl(const Network::Impl& i
     const auto& posB = impl.positionalBuckets[std::size_t(state.bucket16)];
     // Expose the common scale and clipping limit as constants across all
     // three stages. Every grouping has its own load-time lane check.
-    const auto positional = [&](int scale, int maxQ, [[maybe_unused]] bool pairedH3) {
+    const auto positional = [&](int scale, int maxQ, [[maybe_unused]] bool useWordH3) {
         std::array<std::uint8_t, kExpectedPosH2> posH2{};
         std::array<std::uint8_t, kExpectedPosH3> posH3{};
 
 #if NNUEX_HAS_AVX2_INTRINSICS
+        if (useWordH3)
+        {
+            alignas(32) std::int32_t acc[16];
+            sum_h2<kExpectedH1Pos>(state.positionalH1Clip.data(), posB.h2WeightPacked4.data(),
+                                   posB.h2Bias.data(), acc);
+            const auto value = posB.wordH3.evaluate(pack_h2(acc), posB.h3WeightPacked4.data(),
+                                                    impl.wordOutputWeight.data());
+            return impl.wordOutputBias + value;
+        }
         if (impl.splitH2)
             split_h2<kExpectedH1Pos>(
               state.positionalH1Clip.data(), posB.h2WeightPacked4.data(), posB.h2Bias.data(),
@@ -2722,21 +2776,15 @@ std::optional<Evaluation> evaluate_incremental_state_impl(const Network::Impl& i
             dense_layer_clip_q_fixed_out16<kExpectedH1Pos>(
               state.positionalH1Clip.data(), posB.h2Weight.data(), posB.h2WeightPacked4.data(),
               posB.h2Bias.data(), scale, maxQ, impl.groupH2Chunks, posH2.data());
-#if NNUEX_HAS_AVX2_INTRINSICS
-        if (pairedH3)
-            PairedH3::evaluate(posH2.data(), posB.h3WeightPacked4.data(), posB.h3Bias.data(),
-                               posH3.data());
-        else
-#endif
-            dense_layer_clip_q_fixed_out32<kExpectedPosH2>(
-              posH2.data(), posB.h3Weight.data(), posB.h3WeightPacked4.data(), posB.h3Bias.data(),
-              scale, maxQ, posH3.data());
+        dense_layer_clip_q_fixed_out32<kExpectedPosH2>(
+          posH2.data(), posB.h3Weight.data(), posB.h3WeightPacked4.data(), posB.h3Bias.data(),
+          scale, maxQ, posH3.data());
         return dense_output_acc_q_fixed_32(posH3.data(), impl.positionalOutputWeight.data(),
                                           impl.positionalOutputBias, maxQ);
     };
-    // Restrict paired H3 to the existing common-scale specialization.
+    // Restrict the signed-word H3 kernel to the existing common-scale specialization.
     // Split H2 uses its own weight check and works at any supported scale.
-    const bool standard = impl.pairedH3 && impl.groupH2Chunks
+    const bool standard = impl.useWordH3 && impl.splitH2 && impl.groupH2Chunks
                        && impl.weightScaleHidden == kCommonHiddenWeightScale
                        && impl.hiddenQuantizedOne == kMaxPackedHiddenQuantizedOne;
     const auto posOutAccQ =
