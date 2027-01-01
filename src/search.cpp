@@ -142,6 +142,38 @@ void update_all_stats(const Position& pos,
                       Move            TTMove,
                       int             moveCount);
 
+// Only a king move, a blocker on either king line or a special move
+// can require more than the direct check test for a pseudo-legal move.
+Bitboard special_origins(const Position& pos) {
+    return pos.pieces(KING) | pos.blockers_for_king(WHITE) | pos.blockers_for_king(BLACK);
+}
+
+// Return false for illegal moves. Otherwise supply both flags to search.
+sf_always_inline bool classify_move(const Position&, Bitboard, Move, bool&, bool&);
+
+inline bool classify_move(
+  const Position& pos, Bitboard specialFrom, Move move, bool& capture, bool& givesCheck) {
+    const Square from = move.from_sq(), to = move.to_sq();
+
+    // Require a plain from/to encoding, including clear promotion bits.
+    // The full capture_stage() test considers those bits even on a TT move.
+    if (move.raw() < SQUARE_NB * SQUARE_NB && !(specialFrom & from))
+    {
+        capture    = !pos.empty(to);
+        givesCheck = pos.check_squares(type_of(pos.piece_on(from))) & to;
+        assert(pos.legal(move) && capture == pos.capture_stage(move)
+               && givesCheck == pos.gives_check(move));
+        return true;
+    }
+
+    if (!pos.legal(move))
+        return false;
+
+    capture    = pos.capture_stage(move);
+    givesCheck = pos.gives_check(move);
+    return true;
+}
+
 bool is_shuffling(Move move, Stack* const ss, const Position& pos) {
     if (pos.capture_stage(move) || pos.rule50_count() < 10)
         return false;
@@ -1084,6 +1116,8 @@ moves_loop:  // When in check, search starts here
 
     int moveCount = 0;
 
+    const Bitboard specialFrom = special_origins(pos);
+
     // Step 13. Loop through all pseudo-legal moves until no moves remain
     // or a beta cutoff occurs.
     while ((move = mp.next_move()) != Move::none())
@@ -1093,8 +1127,7 @@ moves_loop:  // When in check, search starts here
         if (move == excludedMove)
             continue;
 
-        // Check for legality
-        if (!pos.legal(move))
+        if (!classify_move(pos, specialFrom, move, capture, givesCheck))
             continue;
 
         // At root obey the "searchmoves" option and skip moves not listed in Root
@@ -1114,9 +1147,7 @@ moves_loop:  // When in check, search starts here
             (ss + 1)->pv = nullptr;
 
         extension  = 0;
-        capture    = pos.capture_stage(move);
         movedPiece = pos.moved_piece(move);
-        givesCheck = pos.gives_check(move);
 
         // Calculate new depth for this move
         newDepth = depth - 1;
@@ -1141,7 +1172,9 @@ moves_loop:  // When in check, search starts here
                 mp.skip_quiet_moves();
 
             // Reduced depth of the next LMR search
-            int lmrDepth = newDepth - r / 1024;
+            // The non-PV window term is at most 608, below the base offset.
+            assert(PvNode || r >= 0);
+            int lmrDepth = newDepth - (PvNode ? r / 1024 : r >> 10);
 
             if (capture || givesCheck)
             {
@@ -1703,17 +1736,16 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     MovePicker mp(pos, ttData.move, DEPTH_QS, &mainHistory, &lowPlyHistory, &captureHistory,
                   ss, &sharedHistory, ss->ply);
 
+    const Bitboard specialFrom = special_origins(pos);
+
     // Step 5. Loop through all pseudo-legal moves until no moves remain or a beta
     // cutoff occurs.
     while ((move = mp.next_move()) != Move::none())
     {
         assert(move.is_ok());
 
-        if (!pos.legal(move))
+        if (!classify_move(pos, specialFrom, move, capture, givesCheck))
             continue;
-
-        givesCheck = pos.gives_check(move);
-        capture    = pos.capture_stage(move);
 
         moveCount++;
 
@@ -1823,7 +1855,8 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
 
 Depth Search::Worker::reduction(bool i, Depth d, int mn, int window) const {
     int reductionScale = reductions[d] * reductions[mn];
-    return reductionScale - window + !i * reductionScale * 238 / 512 + 1182;
+    assert(reductionScale >= 0);
+    return reductionScale - window + ((!i * reductionScale * 238) >> 9) + 1182;
 }
 
 // elapsed() returns the time elapsed since the search started. If the
