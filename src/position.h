@@ -188,6 +188,8 @@ class Position {
     // Other helpers
     bool legal_special(Move m) const;
     bool gives_check_special(Move m) const;
+    void remove_from_piece_sets(Piece pc, Color c, Square s);
+    void move_piece_on_board(Piece pc, Color c, Square from, Square to);
     void move_piece(Square from, Square to);
     template<bool Do>
     void do_castling(Color             us,
@@ -393,24 +395,36 @@ inline void Position::put_piece(Piece pc, Square s) {
     pieceCount[make_piece(color_of(pc), ALL_PIECES)]++;
 }
 
+// Remove the piece from its sets and counts. The caller handles
+// the board and total occupancy when clearing or replacing the square.
+inline void Position::remove_from_piece_sets(Piece pc, Color c, Square s) {
+    assert(piece_on(s) == pc && color_of(pc) == c);
+    byTypeBB[type_of(pc)] ^= s;
+    byColorBB[c] ^= s;
+    --pieceCount[pc];
+    --pieceCount[make_piece(c, ALL_PIECES)];
+}
+
 inline void Position::remove_piece(Square s) {
     Piece pc = board[s];
     byTypeBB[ALL_PIECES] ^= s;
-    byTypeBB[type_of(pc)] ^= s;
-    byColorBB[color_of(pc)] ^= s;
+    remove_from_piece_sets(pc, color_of(pc), s);
     board[s] = NO_PIECE;
-    pieceCount[pc]--;
-    pieceCount[make_piece(color_of(pc), ALL_PIECES)]--;
+}
+
+// Move between squares after updating total occupancy.
+inline void Position::move_piece_on_board(Piece pc, Color c, Square from, Square to) {
+    assert(piece_on(from) == pc && color_of(pc) == c);
+    byTypeBB[type_of(pc)] ^= from | to;
+    byColorBB[c] ^= from | to;
+    board[from] = NO_PIECE;
+    board[to]   = pc;
 }
 
 inline void Position::move_piece(Square from, Square to) {
-    Piece    pc     = board[from];
-    Bitboard fromTo = from | to;
-    byTypeBB[ALL_PIECES] ^= fromTo;
-    byTypeBB[type_of(pc)] ^= fromTo;
-    byColorBB[color_of(pc)] ^= fromTo;
-    board[from] = NO_PIECE;
-    board[to]   = pc;
+    Piece pc = board[from];
+    byTypeBB[ALL_PIECES] ^= from | to;
+    move_piece_on_board(pc, color_of(pc), from, to);
 }
 
 inline void Position::swap_piece(Square s, Piece pc) {

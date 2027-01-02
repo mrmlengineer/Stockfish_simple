@@ -697,20 +697,24 @@ void Position::do_move(Move                      m,
     ++st->rule50;
     ++st->pliesFromNull;
 
+    const MoveType kind     = m.type_of();
+    const bool     ordinary = kind == NORMAL;
+
     Color  us       = sideToMove;
     Color  them     = ~us;
     Square from     = m.from_sq();
     Square to       = m.to_sq();
     Piece  pc       = piece_on(from);
-    Piece  captured = m.type_of() == EN_PASSANT ? make_piece(them, PAWN) : piece_on(to);
+    Piece  captured = kind == EN_PASSANT ? make_piece(them, PAWN) : piece_on(to);
+
+    Key moveKey   = Zobrist::psq[pc][from] ^ Zobrist::psq[pc][to];
+    Key victimKey = Zobrist::psq[captured][to];
 
 #ifndef NO_PREFETCH
-    // Estimate the TT address from piece movement alone. Special moves,
-    // rights and rule 50 can change it, so prefetch the final key below too.
-    const Key hint = k ^ Zobrist::psq[pc][from] ^ Zobrist::psq[pc][to]
-                   ^ Zobrist::psq[captured][to];
+    // Reuse the piece keys for an early estimate. Prefetch the final
+    // entry below after special moves, rights and rule 50 are accounted for.
     if (tt)
-        prefetch(tt->first_entry(hint));
+        prefetch(tt->first_entry(k ^ moveKey ^ victimKey));
 #endif
 
     bool checkEP = false;
@@ -734,10 +738,10 @@ void Position::do_move(Move                      m,
     dp.reset(pc);
     add_dirty_feature(pc, from);
     assert(color_of(pc) == us);
-    assert(captured == NO_PIECE || color_of(captured) == (m.type_of() != CASTLING ? them : us));
+    assert(captured == NO_PIECE || color_of(captured) == (kind != CASTLING ? them : us));
     assert(type_of(captured) != KING);
 
-    if (m.type_of() == CASTLING)
+    if (kind == CASTLING)
     {
         assert(pc == make_piece(us, KING));
         assert(captured == make_piece(us, ROOK));
@@ -747,6 +751,8 @@ void Position::do_move(Move                      m,
         if (dp.opCount == 0)
             dirtyFeatureOk = false;
 
+        // do_castling replaced the rook square with the king's destination.
+        moveKey = Zobrist::psq[pc][from] ^ Zobrist::psq[pc][to];
         k ^= Zobrist::psq[captured][rfrom] ^ Zobrist::psq[captured][rto];
         st->nonPawnKey[us] ^= Zobrist::psq[captured][rfrom] ^ Zobrist::psq[captured][rto];
         captured = NO_PIECE;
@@ -759,7 +765,7 @@ void Position::do_move(Move                      m,
         // update non-pawn material.
         if (type_of(captured) == PAWN)
         {
-            if (m.type_of() == EN_PASSANT)
+            if (kind == EN_PASSANT)
             {
                 capsq -= pawn_push(us);
 
@@ -768,32 +774,39 @@ void Position::do_move(Move                      m,
                 assert(relative_rank(us, to) == RANK_6);
                 assert(piece_on(to) == NO_PIECE);
                 assert(piece_on(capsq) == make_piece(them, PAWN));
+
+                victimKey = Zobrist::psq[captured][capsq];
             }
 
-            st->pawnKey ^= Zobrist::psq[captured][capsq];
+            st->pawnKey ^= victimKey;
         }
         else
         {
             st->nonPawnMaterial[them] -= PieceValue[captured];
-            st->nonPawnKey[them] ^= Zobrist::psq[captured][capsq];
+            st->nonPawnKey[them] ^= victimKey;
 
             if (type_of(captured) <= BISHOP)
-                st->minorPieceKey ^= Zobrist::psq[captured][capsq];
+                st->minorPieceKey ^= victimKey;
         }
 
         add_dirty_feature(captured, capsq);
         --dp.pieceCountDelta;
 
-        remove_piece(capsq);
-        k ^= Zobrist::psq[captured][capsq];
+        // A normal move overwrites the target below. Clear the victim's
+        // type bit first, even when both pieces are of the same type.
+        if (ordinary)
+            remove_from_piece_sets(captured, them, to);
+        else
+            remove_piece(capsq);
+
+        k ^= victimKey;
         st->materialKey ^= Zobrist::psq[captured][8 + pieceCount[captured]];
 
         // Reset rule 50 counter
         st->rule50 = 0;
     }
 
-    // Update hash key
-    k ^= Zobrist::psq[pc][from] ^ Zobrist::psq[pc][to];
+    k ^= moveKey;
 
     // Reset en passant square
     if (st->epSquare != SQ_NONE)
@@ -811,7 +824,12 @@ void Position::do_move(Move                      m,
     }
 
     // Move the piece. The tricky Chess960 castling is handled earlier
-    if (m.type_of() != CASTLING)
+    if (ordinary)
+    {
+        byTypeBB[ALL_PIECES] = (pieces() ^ from) | to;
+        move_piece_on_board(pc, us, from, to);
+    }
+    else if (kind != CASTLING)
         move_piece(from, to);
 
     // If the moving piece is a pawn do some special extra work
@@ -821,7 +839,7 @@ void Position::do_move(Move                      m,
         if ((int(to) ^ int(from)) == 16)
             checkEP = true;
 
-        else if (m.type_of() == PROMOTION)
+        else if (kind == PROMOTION)
         {
             Piece     promotion     = make_piece(us, m.promotion_type());
             PieceType promotionType = type_of(promotion);
@@ -848,7 +866,7 @@ void Position::do_move(Move                      m,
         }
 
         // Update pawn hash key
-        st->pawnKey ^= Zobrist::psq[pc][from] ^ Zobrist::psq[pc][to];
+        st->pawnKey ^= moveKey;
 
         // Reset rule 50 draw counter
         st->rule50 = 0;
@@ -856,13 +874,13 @@ void Position::do_move(Move                      m,
 
     else
     {
-        st->nonPawnKey[us] ^= Zobrist::psq[pc][from] ^ Zobrist::psq[pc][to];
+        st->nonPawnKey[us] ^= moveKey;
 
         if (type_of(pc) <= BISHOP)
-            st->minorPieceKey ^= Zobrist::psq[pc][from] ^ Zobrist::psq[pc][to];
+            st->minorPieceKey ^= moveKey;
     }
 
-    if (m.type_of() != CASTLING && m.type_of() != PROMOTION)
+    if (kind != CASTLING && kind != PROMOTION)
         add_dirty_feature(pc, to);
 
     if (history)
@@ -946,9 +964,9 @@ void Position::do_move(Move                      m,
     // occurrence of the same position, negative in the 3-fold case, or zero
     // if the position was not repeated.
     st->repetition = 0;
-    int end = std::min(st->rule50, st->pliesFromNull);
-    if (end >= 4)
+    if (st->rule50 >= 4 && st->pliesFromNull >= 4)
     {
+        const int end = std::min(st->rule50, st->pliesFromNull);
         StateInfo* stp = st->previous->previous;
         for (int i = 4; i <= end; i += 2)
         {
@@ -969,7 +987,7 @@ void Position::do_move(Move                      m,
     assert(dp.opCount >= 2 && dp.opCount <= 4);
     assert(dp.ops[0].featureIndex != Eval::NNUEX::InvalidFeatureIndex);
     assert(dp.pieceCountDelta == (captured ? -1 : 0));
-    assert(dp.opCount == (m.type_of() == CASTLING ? 4 : captured ? 3 : 2));
+    assert(dp.opCount == (kind == CASTLING ? 4 : captured ? 3 : 2));
 }
 
 
